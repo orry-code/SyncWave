@@ -1,0 +1,8 @@
+{
+  "name": "Remix SyncWave",
+  "description": "Synchronized multi-phone YouTube listening room with NTP-style clock sync and precision wall-clock playback scheduling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
