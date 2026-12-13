@@ -5,12 +5,28 @@ import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+
+private fun stripPlaybackRangeParams(rawUrl: String): String {
+  val qIdx = rawUrl.indexOf('?')
+  if (qIdx < 0) return rawUrl
+  val base = rawUrl.substring(0, qIdx)
+  val query = rawUrl.substring(qIdx + 1)
+  val dropKeys = setOf("range", "rn", "rbuf", "alr", "srfvp")
+  val kept =
+    query.split("&").filter { pair ->
+      val key = pair.substringBefore('=')
+      key !in dropKeys && pair.isNotBlank()
+    }
+  return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
+}
 
 private fun buildYouTubePlayerHtml(originUrl: String): String = """
 <!DOCTYPE html>
@@ -296,7 +312,45 @@ fun YouTubePlayerWebView(
           object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
           }
-        webViewClient = WebViewClient()
+        webViewClient =
+          object : WebViewClient() {
+            override fun shouldInterceptRequest(
+              view: WebView?,
+              request: WebResourceRequest?,
+            ): WebResourceResponse? {
+              val req = request ?: return null
+              if (!req.method.equals("GET", ignoreCase = true)) return null
+              val urlStr = req.url?.toString() ?: return null
+              if (!urlStr.contains(".googlevideo.com/videoplayback", ignoreCase = true)) return null
+              if (urlStr.contains("ump=1", ignoreCase = true) ||
+                  urlStr.contains("sabr=1", ignoreCase = true)
+              ) {
+                return null
+              }
+              val activeVid = bridge.currentActiveVideoId ?: return null
+              val mime = req.url.getQueryParameter("mime").orEmpty()
+              val itag = req.url.getQueryParameter("itag")?.toIntOrNull() ?: 0
+              val isUsableStream =
+                mime.startsWith("audio/", ignoreCase = true) ||
+                  itag == 18 ||
+                  itag == 22 ||
+                  itag == 37 ||
+                  itag == 43
+              if (isUsableStream) {
+                val cleanUrl = stripPlaybackRangeParams(urlStr)
+                bridge.notifyInterceptedStream(
+                  videoId = activeVid,
+                  url = cleanUrl,
+                  mimeType =
+                    mime.ifBlank {
+                      if (itag == 18 || itag == 22 || itag == 37) "video/mp4" else "audio/mp4"
+                    },
+                  headers = req.requestHeaders ?: emptyMap(),
+                )
+              }
+              return null
+            }
+          }
         addJavascriptInterface(bridge, "AndroidBridge")
         bridge.attachWebView(this)
         loadDataWithBaseURL(

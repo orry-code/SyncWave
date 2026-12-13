@@ -1,9 +1,13 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -19,15 +23,23 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.example.sync.AppUpdateNotifier
 import com.example.ui.screens.LobbyScreen
 import com.example.ui.screens.RoomScreen
 import com.example.ui.theme.SyncWaveTheme
 import com.example.viewmodel.SyncRoomViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
   private val roomViewModel: SyncRoomViewModel by viewModels()
+
+  private var activeVolumeKeyCode: Int? = null
+  private var volumeHoldTriggered: Boolean = false
+  private var volumeHoldJob: Job? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -92,6 +104,7 @@ class MainActivity : ComponentActivity() {
               onAdjustManualOffset = roomViewModel::adjustManualOffsetMs,
               onResetManualOffset = roomViewModel::resetManualOffsetMs,
               onScreenSaverVisibilitySecondsChange = roomViewModel::setScreenSaverVisibilitySeconds,
+              onSetScreenSaverActive = roomViewModel::setScreenSaverActive,
               onTriggerNtpResync = roomViewModel::triggerNtpResync,
               onCheckForUpdates = { roomViewModel.checkForAppUpdate(manual = true) },
               onNotificationPermissionChanged = roomViewModel::onNotificationPermissionResult,
@@ -104,6 +117,80 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    val state = roomViewModel.uiState.value
+    if (state.inRoom &&
+        state.isScreenSaverActive &&
+        (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+    ) {
+      if (event?.repeatCount == 0 && activeVolumeKeyCode == null) {
+        activeVolumeKeyCode = keyCode
+        volumeHoldTriggered = false
+        volumeHoldJob?.cancel()
+        volumeHoldJob =
+          lifecycleScope.launch {
+            delay(VOLUME_HOLD_THRESHOLD_MS)
+            val current = roomViewModel.uiState.value
+            if (activeVolumeKeyCode == keyCode &&
+                !volumeHoldTriggered &&
+                current.inRoom &&
+                current.isScreenSaverActive
+            ) {
+              volumeHoldTriggered = true
+              window?.decorView?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+              roomViewModel.triggerScreenSaverVolumeAction(
+                isNext = keyCode == KeyEvent.KEYCODE_VOLUME_UP
+              )
+            }
+          }
+      }
+      return true
+    }
+    return super.onKeyDown(keyCode, event)
+  }
+
+  override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+    if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+        activeVolumeKeyCode == keyCode
+    ) {
+      volumeHoldJob?.cancel()
+      volumeHoldJob = null
+      val wasTriggered = volumeHoldTriggered
+      activeVolumeKeyCode = null
+      volumeHoldTriggered = false
+      if (!wasTriggered && roomViewModel.uiState.value.isScreenSaverActive) {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val direction =
+          if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE
+          else AudioManager.ADJUST_LOWER
+        audioManager?.adjustStreamVolume(
+          AudioManager.STREAM_MUSIC,
+          direction,
+          AudioManager.FLAG_SHOW_UI,
+        )
+      }
+      return true
+    }
+    return super.onKeyUp(keyCode, event)
+  }
+
+  override fun onPause() {
+    super.onPause()
+    cancelPendingVolumeHold()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (!hasFocus) cancelPendingVolumeHold()
+  }
+
+  private fun cancelPendingVolumeHold() {
+    volumeHoldJob?.cancel()
+    volumeHoldJob = null
+    activeVolumeKeyCode = null
+    volumeHoldTriggered = false
   }
 
   override fun onResume() {
@@ -151,5 +238,9 @@ class MainActivity : ComponentActivity() {
         roomViewModel.handleSharedContent(sharedText)
       }
     }
+  }
+
+  companion object {
+    private const val VOLUME_HOLD_THRESHOLD_MS = 480L
   }
 }

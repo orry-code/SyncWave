@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -147,6 +148,7 @@ fun RoomQueueCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Row(
+          modifier = Modifier.weight(1f),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -161,72 +163,83 @@ fun RoomQueueCard(
               modifier = Modifier.padding(8.dp).size(18.dp),
             )
           }
-          Column {
+          Column(modifier = Modifier.weight(1f)) {
             Text(
               text = "Up Next",
               style = MaterialTheme.typography.titleMedium,
               color = MaterialTheme.colorScheme.onSurface,
             )
             val subText =
-              if (queue.size > 1) "${queue.size} tracks · Hold 0.5s & drag to reorder"
-              else "${queue.size} ${if (queue.size == 1) "track" else "tracks"} queued"
-            Text(
+              if (queue.size > 1) "${queue.size} tracks · Swipe right to remove · Hold to reorder"
+              else if (queue.size == 1) "1 track queued · Swipe right to remove"
+              else "0 tracks queued"
+            FadedEdgeMarqueeText(
               text = subText,
               style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Normal,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
         }
 
         if (queue.isNotEmpty() || (autoplayEnabled && autoplaySuggestion != null)) {
-          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val nextInteraction = remember { MutableInteractionSource() }
-            FilledTonalButton(
-              onClick = {
-                haptics.confirm()
-                onPlayNext()
-              },
-              interactionSource = nextInteraction,
-              shape = CircleShape,
-              modifier =
-                Modifier.height(48.dp)
-                  .expressivePressScale(nextInteraction)
-                  .testTag("queue_play_next_button"),
-            ) {
-              Icon(
-                imageVector = Icons.Default.SkipNext,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-              )
-              Spacer(Modifier.width(4.dp))
-              Text("Next")
-            }
-            if (queue.isNotEmpty()) {
-              val clearInteraction = remember { MutableInteractionSource() }
-              FilledTonalIconButton(
-                onClick = {
-                  haptics.tap()
-                  onClearQueue()
-                },
-                interactionSource = clearInteraction,
-                colors =
-                  IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                  ),
-                modifier =
-                  Modifier.size(48.dp)
-                    .expressivePressScale(clearInteraction)
-                    .testTag("clear_queue_button"),
-              ) {
-                Icon(
-                  imageVector = Icons.Default.DeleteSweep,
-                  contentDescription = "Clear queue",
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-            }
+          val nextInteraction = remember { MutableInteractionSource() }
+          FilledTonalButton(
+            onClick = {
+              haptics.confirm()
+              onPlayNext()
+            },
+            interactionSource = nextInteraction,
+            shape = CircleShape,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            modifier =
+              Modifier.height(48.dp)
+                .expressivePressScale(nextInteraction)
+                .testTag("queue_play_next_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.SkipNext,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("Next", fontWeight = FontWeight.Bold)
           }
+        }
+      }
+
+      if (queue.isNotEmpty()) {
+        val clearInteraction = remember { MutableInteractionSource() }
+        FilledTonalButton(
+          onClick = {
+            haptics.confirm()
+            onClearQueue()
+          },
+          interactionSource = clearInteraction,
+          shape = CircleShape,
+          colors =
+            ButtonDefaults.filledTonalButtonColors(
+              containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+              contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            ),
+          contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+          modifier =
+            Modifier.fillMaxWidth()
+              .height(48.dp)
+              .expressivePressScale(clearInteraction)
+              .testTag("clear_queue_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.DeleteSweep,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+          )
+          Spacer(Modifier.width(8.dp))
+          Text(
+            text = "Delete all",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+          )
         }
       }
 
@@ -500,102 +513,246 @@ private fun QueueItemRow(
   onPlayNow: () -> Unit,
   onRemove: () -> Unit,
 ) {
-  Surface(
-    color =
-      if (isDragged) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f)
-      else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.84f),
-    shape = if (isDragged) RoundedCornerShape(20.dp) else segmentedListItemShape(index, totalCount),
+  val context = LocalContext.current
+  val density = LocalDensity.current
+  val haptics = rememberSyncHaptics()
+  val scope = rememberCoroutineScope()
+
+  val rowShape =
+    if (isDragged) RoundedCornerShape(20.dp) else segmentedListItemShape(index, totalCount)
+  val maxElasticPullPx = with(density) { 108.dp.toPx() }
+  val armThresholdPx = with(density) { 42.dp.toPx() }
+  val dragOffset = remember(item.queueItemId) { Animatable(0f) }
+  var isArmed by remember(item.queueItemId) { mutableStateOf(false) }
+
+  val pullFraction = (dragOffset.value / maxElasticPullPx).coerceIn(0f, 1f)
+  val pillVisible = !isDragged && dragOffset.value > 2f
+
+  Box(
     modifier =
       Modifier.fillMaxWidth()
-        .testTag("queue_item_$index")
-        .clickable(enabled = !isDragged) { onPlayNow() },
+        .height(IntrinsicSize.Min)
+        .clip(rowShape)
+        .testTag("queue_item_$index"),
   ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      Text(
-        text = "${index + 1}",
-        fontFamily = JetBrainsMonoFontFamily,
-        style = MaterialTheme.typography.labelSmall,
-        color =
-          if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-          else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.width(18.dp),
-      )
-
-      val context = LocalContext.current
-      AsyncImage(
-        model = remember(item.thumbnailUrl) { buildTrimmedArtworkRequest(context, item.thumbnailUrl) },
-        contentDescription = "Thumbnail for ${item.title}",
-        contentScale = ContentScale.Crop,
+    if (pillVisible) {
+      Box(
         modifier =
-          Modifier.size(46.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-      )
-
-      Column(
-        modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+          Modifier.fillMaxWidth()
+            .fillMaxHeight()
+            .background(
+              if (isArmed) MaterialTheme.colorScheme.errorContainer
+              else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+            )
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.CenterStart,
       ) {
-        FadedEdgeMarqueeText(
-          text = item.title,
-          style = MaterialTheme.typography.bodyLarge,
-          fontWeight = FontWeight.SemiBold,
+        Surface(
           color =
-            if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-            else MaterialTheme.colorScheme.onSurface,
-        )
-        val meta = buildString {
-          if (item.artist.isNotBlank()) append(item.artist)
-          if (item.durationSeconds > 0) {
-            if (isNotEmpty()) append(" · ")
-            append(ClockFormatter.formatTrackSeconds(item.durationSeconds))
-          }
-          if (item.addedBy.isNotBlank()) {
-            if (isNotEmpty()) append(" · ")
-            append(item.addedBy)
+            if (isArmed) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.error.copy(alpha = 0.28f),
+          shape = CircleShape,
+          modifier =
+            Modifier.graphicsLayer {
+              val stretch = 0.88f + 0.22f * pullFraction
+              scaleX = stretch
+              scaleY = 1f - 0.05f * pullFraction
+              transformOrigin = TransformOrigin(0f, 0.5f)
+            },
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.DeleteSweep,
+              contentDescription = null,
+              tint =
+                if (isArmed) MaterialTheme.colorScheme.onError
+                else MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.size(18.dp),
+            )
+            Text(
+              text = if (isArmed) "Release to remove" else "Swipe right to remove",
+              style = MaterialTheme.typography.labelLarge,
+              fontWeight = FontWeight.Bold,
+              color =
+                if (isArmed) MaterialTheme.colorScheme.onError
+                else MaterialTheme.colorScheme.onErrorContainer,
+            )
           }
         }
-        FadedEdgeMarqueeText(
-          text = meta.ifBlank { item.videoId },
-          style = MaterialTheme.typography.labelMedium,
-          fontWeight = FontWeight.Normal,
-          color =
-            if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
       }
+    }
 
+    Surface(
+      color =
+        if (isDragged) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f)
+        else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+      shape = rowShape,
+      modifier =
+        Modifier.fillMaxWidth()
+          .offset { IntOffset(dragOffset.value.roundToInt(), 0) }
+          .graphicsLayer {
+            scaleX = 1f + 0.04f * pullFraction
+            transformOrigin = TransformOrigin(0f, 0.5f)
+          }
+          .pointerInput(item.queueItemId, isDragged) {
+            if (isDragged) return@pointerInput
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+              val down = awaitFirstDown(requireUnconsumed = false)
+              val velocityTracker = VelocityTracker()
+              var totalX = 0f
+              var totalY = 0f
+              var lockedHorizontal = false
+              var rejectedAsVertical = false
+              var armedLocal = false
+
+              while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) break
+                val delta = change.positionChange()
+                totalX += delta.x
+                totalY += delta.y
+
+                if (!lockedHorizontal && !rejectedAsVertical) {
+                  if (abs(totalY) > touchSlop && abs(totalY) > abs(totalX)) {
+                    rejectedAsVertical = true
+                    break
+                  }
+                  if (totalX > touchSlop * 0.8f && totalX > abs(totalY)) {
+                    lockedHorizontal = true
+                    velocityTracker.resetTracking()
+                    velocityTracker.addPointerInputChange(change)
+                    change.consume()
+                  }
+                } else if (lockedHorizontal) {
+                  velocityTracker.addPointerInputChange(change)
+                  change.consume()
+                  val rawPositive = totalX.coerceAtLeast(0f)
+                  val elasticDx = maxElasticPullPx * tanh(rawPositive / (maxElasticPullPx * 0.82f))
+                  scope.launch { dragOffset.snapTo(elasticDx) }
+                  val nowArmed = elasticDx >= armThresholdPx
+                  if (nowArmed != armedLocal) {
+                    armedLocal = nowArmed
+                    isArmed = nowArmed
+                    if (nowArmed) haptics.segmentTick() else haptics.tap()
+                  }
+                }
+              }
+
+              if (lockedHorizontal) {
+                val vx = velocityTracker.calculateVelocity().x
+                val shouldRemove = isArmed || (dragOffset.value > 24f && vx > 340f)
+                isArmed = false
+                if (shouldRemove) {
+                  if (!armedLocal) haptics.confirm()
+                  onRemove()
+                }
+                scope.launch {
+                  dragOffset.animateTo(
+                    targetValue = 0f,
+                    animationSpec =
+                      spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                      ),
+                  )
+                }
+              }
+            }
+          }
+          .clickable(enabled = !isDragged && dragOffset.value < 6f) { onPlayNow() },
+    ) {
       Row(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        Icon(
-          imageVector = Icons.Default.DragHandle,
-          contentDescription = "Hold 0.5 seconds and drag to reorder",
-          tint =
+        Text(
+          text = "${index + 1}",
+          fontFamily = JetBrainsMonoFontFamily,
+          style = MaterialTheme.typography.labelSmall,
+          color =
             if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-          modifier = Modifier.padding(horizontal = 6.dp).size(20.dp),
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.width(18.dp),
         )
-        IconButton(
-          onClick = onRemove,
+
+        AsyncImage(
+          model = remember(item.thumbnailUrl) { buildTrimmedArtworkRequest(context, item.thumbnailUrl) },
+          contentDescription = "Thumbnail for ${item.title}",
+          contentScale = ContentScale.Crop,
           modifier =
-            Modifier.minimumInteractiveComponentSize()
-              .size(38.dp)
-              .testTag("queue_remove_$index"),
+            Modifier.size(46.dp)
+              .clip(RoundedCornerShape(14.dp))
+              .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        )
+
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          FadedEdgeMarqueeText(
+            text = item.title,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            color =
+              if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
+              else MaterialTheme.colorScheme.onSurface,
+          )
+          val meta = buildString {
+            if (item.artist.isNotBlank()) append(item.artist)
+            if (item.durationSeconds > 0) {
+              if (isNotEmpty()) append(" · ")
+              append(ClockFormatter.formatTrackSeconds(item.durationSeconds))
+            }
+            if (item.addedBy.isNotBlank()) {
+              if (isNotEmpty()) append(" · ")
+              append(item.addedBy)
+            }
+          }
+          FadedEdgeMarqueeText(
+            text = meta.ifBlank { item.videoId },
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Normal,
+            color =
+              if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
           Icon(
-            imageVector = Icons.Default.Close,
-            contentDescription = "Remove from queue",
+            imageVector = Icons.Default.DragHandle,
+            contentDescription = "Hold 0.5 seconds and drag to reorder",
             tint =
               if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-              else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
+              else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            modifier = Modifier.padding(horizontal = 6.dp).size(20.dp),
           )
+          IconButton(
+            onClick = onRemove,
+            modifier =
+              Modifier.minimumInteractiveComponentSize()
+                .size(38.dp)
+                .testTag("queue_remove_$index"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Close,
+              contentDescription = "Remove from queue",
+              tint =
+                if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(18.dp),
+            )
+          }
         }
       }
     }

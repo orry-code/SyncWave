@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -99,9 +100,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -115,7 +117,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
-import coil.compose.AsyncImage
 import com.example.network.MusicSearchFilter
 import com.example.player.YouTubePlayerWebView
 import com.example.player.YouTubeSyncBridge
@@ -126,8 +127,9 @@ import com.example.ui.components.ClockFormatter
 import com.example.ui.components.FadedEdgeMarqueeText
 import com.example.ui.components.MonochromaticLiveBackground
 import com.example.ui.components.UpdateAvailableBanner
-import com.example.ui.components.buildTrimmedArtworkRequest
 import com.example.ui.components.expressivePressScale
+import com.example.ui.components.rememberArtworkAspectRatio
+import com.example.ui.components.rememberPrewarmedBlurredArtwork
 import com.example.ui.components.rememberSyncHaptics
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.viewmodel.SyncWaveUiState
@@ -160,6 +162,7 @@ fun RoomScreen(
   onAdjustManualOffset: (Long) -> Unit,
   onResetManualOffset: () -> Unit,
   onScreenSaverVisibilitySecondsChange: (Int) -> Unit,
+  onSetScreenSaverActive: (Boolean) -> Unit,
   onTriggerNtpResync: () -> Unit,
   onCheckForUpdates: () -> Unit,
   onNotificationPermissionChanged: (Boolean) -> Unit,
@@ -176,7 +179,7 @@ fun RoomScreen(
 
   var showQrDialog by rememberSaveable { mutableStateOf(false) }
   var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
-  var isScreenSaverActive by rememberSaveable { mutableStateOf(false) }
+  val isScreenSaverActive = uiState.isScreenSaverActive
   var isVideoFullscreen by rememberSaveable { mutableStateOf(false) }
   var fullscreenOpenedFromMusicMode by rememberSaveable { mutableStateOf(false) }
   var isQueueDragging by remember { mutableStateOf(false) }
@@ -206,8 +209,8 @@ fun RoomScreen(
         targetValue = target.coerceIn(0f, 1f),
         animationSpec =
           spring(
-            dampingRatio = 0.86f,
-            stiffness = Spring.StiffnessMediumLow,
+            dampingRatio = 0.90f,
+            stiffness = 360f,
           ),
       )
     }
@@ -318,7 +321,8 @@ fun RoomScreen(
 
   val pMorph = musicModeProgress.value
   val pillVisible = track != null && !isVideoFullscreen && !isScreenSaverActive && pMorph < 0.98f
-  val pillClearancePx = if (pillVisible) with(density) { 102.dp.toPx() } else 0f
+  val prewarmedBackdrop = rememberPrewarmedBlurredArtwork(track?.thumbnailUrl)
+  val topBarBottomDp = with(density) { topBarBottomPx.toDp() }
 
   Box(
     modifier =
@@ -331,7 +335,16 @@ fun RoomScreen(
     // LAYER 0: Main Room Screen (live monochromatic gradient + Scaffold + Scrollable content)
     MonochromaticLiveBackground(
       activityLevel = bgActivity,
-      modifier = Modifier.fillMaxSize().zIndex(0f),
+      modifier =
+        Modifier.fillMaxSize()
+          .zIndex(0f)
+          .graphicsLayer {
+            if (pMorph > 0.001f) {
+              val s = 1f - 0.03f * pMorph
+              scaleX = s
+              scaleY = s
+            }
+          },
     ) {
       Scaffold(
         containerColor = Color.Transparent,
@@ -348,7 +361,7 @@ fun RoomScreen(
             },
             onEnterScreenSaver = {
               haptics.confirm()
-              isScreenSaverActive = true
+              onSetScreenSaverActive(true)
             },
             onShowQr = {
               haptics.tap()
@@ -493,173 +506,210 @@ fun RoomScreen(
     val showFullscreenWebView =
       isVideoFullscreen && !isScreenSaverActive && track != null && rootWidthPx > 0f && rootHeightPx > 0f
     val showMusicModeVideo =
-      !isVideoFullscreen && !isScreenSaverActive && pMorph >= 0.80f && isVideoTrack && musicModeVideoSlotBounds.width > 8f
+      !isVideoFullscreen && !isScreenSaverActive && pMorph >= 0.72f && isVideoTrack && musicModeVideoSlotBounds.width > 8f
     val roomSlotInViewport =
-      pMorph <= 0.005f &&
+      pMorph < 0.36f &&
         !isVideoFullscreen &&
         !isScreenSaverActive &&
         roomVideoSlotBounds.width > 8f &&
-        roomVideoSlotBounds.top >= (topBarBottomPx - 4f) &&
-        roomVideoSlotBounds.bottom <= (rootHeightPx - pillClearancePx + 8f)
+        roomVideoSlotBounds.bottom > topBarBottomPx &&
+        roomVideoSlotBounds.top < rootHeightPx
 
+    val roomSlotFadeAlpha = (1f - pMorph * 2.8f).coerceIn(0f, 1f)
     val musicModeVideoAlpha by
       animateFloatAsState(
         targetValue = if (showMusicModeVideo) 1f else 0f,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
         label = "music_mode_video_alpha",
       )
 
-    // LAYER 1 / 11 / 12: SINGLE STATIONARY WebView — NEVER reparented or destroyed across mode switches
-    val webViewModifier =
+    // LAYER 1 / 11 / 12: SINGLE STATIONARY WebView — NEVER reparented or destroyed across mode switches.
+    // When in Room Mode, the clipping container starts right below RoomTopBar so scrolling clips cleanly
+    // behind the top bar while keeping the player aspect ratio 100% locked.
+    val webViewZIndex =
       when {
-        showFullscreenWebView ->
-          Modifier.zIndex(12f).fillMaxSize().alpha(1f)
-        showMusicModeVideo -> {
-          val wDp = with(density) { musicModeVideoSlotBounds.width.toDp() }
-          val hDp = with(density) { musicModeVideoSlotBounds.height.toDp() }
-          val corner = if (musicModeHeroExpanded) 26.dp else 14.dp
-          Modifier.zIndex(11f)
-            .offset {
-              IntOffset(
-                musicModeVideoSlotBounds.left.roundToInt(),
-                musicModeVideoSlotBounds.top.roundToInt(),
-              )
-            }
-            .size(wDp, hDp)
-            .clip(RoundedCornerShape(corner))
-            .alpha(musicModeVideoAlpha)
-        }
-        roomSlotInViewport -> {
-          val wDp = with(density) { roomVideoSlotBounds.width.toDp() }
-          val hDp = with(density) { roomVideoSlotBounds.height.toDp() }
-          Modifier.zIndex(1f)
-            .offset {
-              IntOffset(
-                roomVideoSlotBounds.left.roundToInt(),
-                roomVideoSlotBounds.top.roundToInt(),
-              )
-            }
-            .size(wDp, hDp)
-            .clip(MaterialTheme.shapes.medium)
-            .alpha(1f)
-        }
-        else ->
-          Modifier.zIndex(0.2f).size(1.dp).alpha(0.01f)
+        showFullscreenWebView -> 12f
+        showMusicModeVideo -> 11f
+        roomSlotInViewport -> 1f
+        else -> 0.2f
       }
+    Box(
+      modifier =
+        if (roomSlotInViewport) {
+          Modifier.fillMaxSize().zIndex(webViewZIndex).padding(top = topBarBottomDp).clipToBounds()
+        } else {
+          Modifier.fillMaxSize().zIndex(webViewZIndex)
+        },
+    ) {
+      val webViewModifier =
+        when {
+          showFullscreenWebView ->
+            Modifier.fillMaxSize().alpha(1f)
+          showMusicModeVideo -> {
+            val wDp = with(density) { musicModeVideoSlotBounds.width.toDp() }
+            val hDp = with(density) { musicModeVideoSlotBounds.height.toDp() }
+            val corner = if (musicModeHeroExpanded) 26.dp else 14.dp
+            Modifier
+              .offset {
+                IntOffset(
+                  musicModeVideoSlotBounds.left.roundToInt(),
+                  musicModeVideoSlotBounds.top.roundToInt(),
+                )
+              }
+              .size(wDp, hDp)
+              .clip(RoundedCornerShape(corner))
+              .alpha(musicModeVideoAlpha)
+          }
+          roomSlotInViewport -> {
+            val wDp = with(density) { roomVideoSlotBounds.width.toDp() }
+            val hDp = with(density) { roomVideoSlotBounds.height.toDp() }
+            Modifier
+              .offset {
+                IntOffset(
+                  roomVideoSlotBounds.left.roundToInt(),
+                  (roomVideoSlotBounds.top - topBarBottomPx).roundToInt(),
+                )
+              }
+              .size(wDp, hDp)
+              .clip(MaterialTheme.shapes.medium)
+              .alpha(roomSlotFadeAlpha)
+          }
+          else ->
+            Modifier.size(1.dp).alpha(0.01f)
+        }
 
-    YouTubePlayerWebView(
-      bridge = youTubeBridge,
-      modifier = webViewModifier,
-    )
+      YouTubePlayerWebView(
+        bridge = youTubeBridge,
+        modifier = webViewModifier,
+      )
+    }
 
-    // LAYER 2: RoomScreen video HUD overlay (No Track, Priming spinner, Clock badge, Expand button)
-    if (pMorph <= 0.005f && roomVideoSlotBounds.width > 8f && roomVideoSlotBounds.top >= (topBarBottomPx - 4f)) {
+    // LAYER 2: RoomScreen video HUD overlay (clips seamlessly below top bar, no ratio distortion on scroll)
+    if (roomSlotInViewport && roomSlotFadeAlpha > 0.01f) {
       val wDp = with(density) { roomVideoSlotBounds.width.toDp() }
       val hDp = with(density) { roomVideoSlotBounds.height.toDp() }
       Box(
         modifier =
-          Modifier.zIndex(2f)
-            .offset {
-              IntOffset(
-                roomVideoSlotBounds.left.roundToInt(),
-                roomVideoSlotBounds.top.roundToInt(),
-              )
-            }
-            .size(wDp, hDp)
-            .clip(MaterialTheme.shapes.medium),
+          Modifier.fillMaxSize()
+            .zIndex(2f)
+            .padding(top = topBarBottomDp)
+            .clipToBounds(),
       ) {
-        if (track == null) {
-          Box(
-            modifier =
-              Modifier.fillMaxSize()
-                .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f)),
-            contentAlignment = Alignment.Center,
-          ) {
-            Column(
-              horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(6.dp),
-              modifier = Modifier.padding(20.dp),
-            ) {
-              Text(
-                text = "No Track Loaded",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-              Text(
-                text = "Search YT Music below or share directly from YouTube.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-
-        if (uiState.isPrimingLocal) {
-          Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
-            shape = CircleShape,
-            modifier = Modifier.align(Alignment.Center),
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              LoadingIndicator(
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(26.dp),
-              )
-              Text(
-                text = "Priming audio...",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-            }
-          }
-        }
-
-        Surface(
-          color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.84f),
-          shape = CircleShape,
-          modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
+        Box(
+          modifier =
+            Modifier
+              .offset {
+                IntOffset(
+                  roomVideoSlotBounds.left.roundToInt(),
+                  (roomVideoSlotBounds.top - topBarBottomPx).roundToInt(),
+                )
+              }
+              .size(wDp, hDp)
+              .clip(MaterialTheme.shapes.medium)
+              .graphicsLayer { alpha = roomSlotFadeAlpha },
         ) {
-          Text(
-            text = ClockFormatter.formatWallClockWithMillis(uiState.syncedNowMs),
-            fontFamily = JetBrainsMonoFontFamily,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-          )
-        }
+          if (track == null) {
+            Box(
+              modifier =
+                Modifier.fillMaxSize()
+                  .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(20.dp),
+              ) {
+                Text(
+                  text = "No Track Loaded",
+                  style = MaterialTheme.typography.titleLarge,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Search YT Music below or share directly from YouTube.",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
 
-        if (track != null) {
-          val expandBtnInt = remember { MutableInteractionSource() }
+          if (uiState.isPrimingLocal) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+              shape = CircleShape,
+              modifier = Modifier.align(Alignment.Center),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                LoadingIndicator(
+                  color = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(26.dp),
+                )
+                Text(
+                  text = "Priming audio...",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+              }
+            }
+          }
+
           Surface(
-            onClick = {
-              haptics.confirm()
-              enterVideoFullscreen(fromMusicMode = false)
-            },
-            interactionSource = expandBtnInt,
-            color = Color.Black.copy(alpha = 0.56f),
+            color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.84f),
             shape = CircleShape,
-            modifier =
-              Modifier.align(Alignment.BottomEnd)
-                .padding(10.dp)
-                .size(48.dp)
-                .expressivePressScale(expandBtnInt)
-                .testTag("video_player_fullscreen_button"),
+            modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
           ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = Icons.Default.Fullscreen,
-                contentDescription = "Open fullscreen video player",
-                tint = Color.White,
-                modifier = Modifier.size(22.dp),
-              )
+            Text(
+              text = ClockFormatter.formatWallClockWithMillis(uiState.syncedNowMs),
+              fontFamily = JetBrainsMonoFontFamily,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+          }
+
+          if (track != null) {
+            val expandBtnInt = remember { MutableInteractionSource() }
+            Surface(
+              onClick = {
+                haptics.confirm()
+                enterVideoFullscreen(fromMusicMode = false)
+              },
+              interactionSource = expandBtnInt,
+              color = Color.Black.copy(alpha = 0.56f),
+              shape = CircleShape,
+              modifier =
+                Modifier.align(Alignment.BottomEnd)
+                  .padding(10.dp)
+                  .size(48.dp)
+                  .expressivePressScale(expandBtnInt)
+                  .testTag("video_player_fullscreen_button"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Default.Fullscreen,
+                  contentDescription = "Open fullscreen video player",
+                  tint = Color.White,
+                  modifier = Modifier.size(22.dp),
+                )
+              }
             }
           }
         }
       }
+    }
+
+    if (pMorph > 0.002f && !isVideoFullscreen && !isScreenSaverActive) {
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .zIndex(9f)
+            .background(Color.Black.copy(alpha = 0.36f * pMorph)),
+      )
     }
 
     // LAYER 5: Fixed M3 Expressive Floating Bottom Music Pill (CD spin + faded marquee + 3 controls)
@@ -685,6 +735,7 @@ fun RoomScreen(
         MusicModeSheet(
           uiState = uiState,
           morphProgress = pMorph,
+          prewarmedBackdrop = prewarmedBackdrop,
           onSetVideoFullscreen = { enter ->
             if (enter) enterVideoFullscreen(fromMusicMode = true) else exitVideoFullscreen()
           },
@@ -776,7 +827,7 @@ fun RoomScreen(
         onScheduleSeek = onScheduleSeek,
         onSchedulePrevious = onSchedulePrevious,
         onPlayNext = onPlayNext,
-        onExitScreenSaver = { isScreenSaverActive = false },
+        onExitScreenSaver = { onSetScreenSaverActive(false) },
       )
     }
   }
@@ -799,7 +850,7 @@ fun RoomScreen(
       onResetManualOffset = onResetManualOffset,
       onScreenSaverVisibilitySecondsChange = onScreenSaverVisibilitySecondsChange,
       onToggleAutoplay = onToggleAutoplay,
-      onOpenScreenSaver = { isScreenSaverActive = true },
+      onOpenScreenSaver = { onSetScreenSaverActive(true) },
       onTriggerNtpResync = onTriggerNtpResync,
       onUnlockSpeakers = onUnlockSpeakers,
       onShowQr = { showQrDialog = true },
@@ -1047,7 +1098,7 @@ private fun RoomTopBar(
         shape = CircleShape,
       ) {
         Text(
-          text = "$deviceCount ${if (deviceCount == 1) "Phone" else "Phones"}",
+          text = "$deviceCount ${if (deviceCount == 1) "Device" else "Devices"}",
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurface,
           modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
@@ -1131,7 +1182,6 @@ private fun RoomPrimaryColumn(
   onDismissStatusBanner: () -> Unit,
   onDismissUpdateBanner: () -> Unit,
 ) {
-  val context = LocalContext.current
   val track = uiState.roomSnapshot?.currentTrack
   val haptics = rememberSyncHaptics()
 
@@ -1347,6 +1397,22 @@ private fun RoomPrimaryColumn(
   }
 
   // Clean Expressive Center Player Card (no URL input box, no sample chips, no cheap visualizer)
+  val measuredRatio =
+    rememberArtworkAspectRatio(
+      imageUrl = track?.thumbnailUrl,
+      isVideo = track?.isVideo == true,
+    )
+  val animatedPlayerAspectRatio by
+    animateFloatAsState(
+      targetValue = if (track == null) 16f / 9f else measuredRatio,
+      animationSpec =
+        spring(
+          dampingRatio = 0.88f,
+          stiffness = Spring.StiffnessMediumLow,
+        ),
+      label = "room_player_aspect_ratio",
+    )
+
   Card(
     colors =
       CardDefaults.cardColors(
@@ -1361,23 +1427,16 @@ private fun RoomPrimaryColumn(
       // Measured anchor box for the single stationary root YouTubePlayerWebView
       Box(
         modifier =
-          Modifier.fillMaxWidth()
-            .aspectRatio(16f / 9f)
+          Modifier.align(Alignment.CenterHorizontally)
+            .widthIn(max = 460.dp)
+            .fillMaxWidth()
+            .aspectRatio(animatedPlayerAspectRatio)
             .clip(MaterialTheme.shapes.medium)
             .background(Color.Black)
             .onGloballyPositioned { coords ->
               onReportVideoSlotBounds(coords.boundsInRoot())
             },
-      ) {
-        if (!track?.thumbnailUrl.isNullOrBlank()) {
-          AsyncImage(
-            model = remember(track?.thumbnailUrl) { buildTrimmedArtworkRequest(context, track?.thumbnailUrl) },
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        }
-      }
+      )
 
       AnimatedContent(
         targetState = (track?.title ?: "Ready for YouTube or YT Music") to track,
@@ -1639,7 +1698,7 @@ private fun ShareRoomDialog(
           color = MaterialTheme.colorScheme.onSurface,
         )
         Text(
-          text = "Scan in SyncWave's QR scanner or enter the room code",
+          text = "Scan with SyncWave or any phone camera — opens the app or live web room",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

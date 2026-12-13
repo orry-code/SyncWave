@@ -236,4 +236,510 @@ class SyncWaveUnitTest {
       withoutApk.preferredOpenUrl,
     )
   }
+
+  @Test
+  fun hybridInviteAndWebClient_supportAppRedirectAndBrowserFallback() {
+    val parsed = YouTubeUrlParser.parseInviteInput("http://192.168.1.45:8765/?code=7k4m&wsPort=8766")
+    assertEquals("192.168.1.45", parsed.hostIp)
+    assertEquals(8766, parsed.wsPort)
+    assertEquals(8765, parsed.httpPort)
+    assertEquals("7K4M", parsed.roomCode)
+
+    val html = com.example.network.WebClientHtml.buildHtml(roomCode = "7K4M", wsPort = 8766, httpPort = 8765)
+    assertTrue(html.contains("package=com.orrycode.syncwave"))
+    assertTrue(html.contains("S.browser_fallback_url="))
+    assertTrue(html.contains("https://github.com/orry-code/SyncWave/releases/latest"))
+    assertTrue(html.contains("/api/search"))
+    assertTrue(html.contains("/api/resolve"))
+    assertTrue(html.contains("/api/stream"))
+    assertTrue(html.contains("strict-origin-when-cross-origin"))
+    assertTrue(html.contains("0 Devices"))
+    assertTrue(html.contains("Connected Devices"))
+    assertFalse(html.contains("0 Phones"))
+    assertFalse(html.contains("Connected Phones"))
+    assertTrue(html.contains("@media (min-width: 840px)"))
+    assertTrue(html.contains("@media (min-width: 1200px)"))
+
+    assertTrue(com.example.network.AppUpdateChecker.isNewerVersion("v2.0.1", "v2.0.0"))
+    assertFalse(com.example.network.AppUpdateChecker.isNewerVersion("v2.0.0", "v2.0.0"))
+  }
+
+  @Test
+  fun directStreamSelector_prefersMuxedMp4AndFallsBackToAdaptiveAudio() {
+    val repo = YouTubeMusicRepository()
+    val muxedSelected =
+      repo.selectBestDirectStreamCandidate(
+        videoId = "vid123",
+        candidates =
+          listOf(
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 140,
+              url = "https://rr1.example.com/videoplayback?itag=140",
+              mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+              bitrate = 128000,
+              contentLength = 500000L,
+              isMuxed = false,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 18,
+              url = "https://rr1.example.com/videoplayback?itag=18",
+              mimeType = "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+              bitrate = 500000,
+              contentLength = 1234567L,
+              isMuxed = true,
+            ),
+          ),
+      )
+    assertNotNull(muxedSelected)
+    assertEquals("https://rr1.example.com/videoplayback?itag=18", muxedSelected?.url)
+    assertEquals("video/mp4", muxedSelected?.mimeType)
+    assertEquals(1234567L, muxedSelected?.contentLength)
+
+    val audioFallback =
+      repo.selectBestDirectStreamCandidate(
+        videoId = "vid123",
+        candidates =
+          listOf(
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 251,
+              url = "https://rr1.example.com/audio.webm",
+              mimeType = "audio/webm; codecs=\"opus\"",
+              bitrate = 160000,
+              contentLength = 400000L,
+              isMuxed = false,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 140,
+              url = "https://rr1.example.com/audio.m4a",
+              mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+              bitrate = 128000,
+              contentLength = 350000L,
+              isMuxed = false,
+            ),
+          ),
+      )
+    assertNotNull(audioFallback)
+    assertEquals("https://rr1.example.com/audio.m4a", audioFallback?.url)
+    assertEquals("audio/mp4", audioFallback?.mimeType)
+  }
+
+  @Test
+  fun musicSearch_classifiesSongsProperlyAndEnforcesStrictFilters() {
+    val repo = YouTubeMusicRepository()
+    // Song row with ATV type must classify as SONG even if album metadata were present
+    val songType =
+      repo.classifySearchResultType(
+        directVideoId = "songVid1111",
+        primaryBrowseId = null,
+        primaryBrowsePageType = "",
+        musicVideoType = "MUSIC_VIDEO_TYPE_ATV",
+        subtitleText = "Song • Artist • 3:45",
+        thumbWidth = 120,
+        thumbHeight = 120,
+        activeFilter = com.example.network.MusicSearchFilter.SONGS,
+      )
+    assertEquals(com.example.sync.MusicSearchResultType.SONG, songType)
+
+    val albumType =
+      repo.classifySearchResultType(
+        directVideoId = null,
+        primaryBrowseId = "MPREb_album123",
+        primaryBrowsePageType = "MUSIC_PAGE_TYPE_ALBUM",
+        musicVideoType = "",
+        subtitleText = "Album • Artist • 2024",
+        thumbWidth = 120,
+        thumbHeight = 120,
+        activeFilter = com.example.network.MusicSearchFilter.ALBUMS,
+      )
+    assertEquals(com.example.sync.MusicSearchResultType.ALBUM, albumType)
+
+    val playlistType =
+      repo.classifySearchResultType(
+        directVideoId = null,
+        primaryBrowseId = "VLPLabc123",
+        primaryBrowsePageType = "MUSIC_PAGE_TYPE_PLAYLIST",
+        musicVideoType = "",
+        subtitleText = "Playlist • Curator • 25 songs",
+        thumbWidth = 120,
+        thumbHeight = 120,
+        activeFilter = com.example.network.MusicSearchFilter.PLAYLISTS,
+      )
+    assertEquals(com.example.sync.MusicSearchResultType.PLAYLIST, playlistType)
+
+    val mixed =
+      listOf(
+        com.example.sync.MusicSearchResult(
+          id = "s1",
+          type = com.example.sync.MusicSearchResultType.SONG,
+          title = "Single Song",
+          subtitle = "Artist",
+          videoId = "s1",
+        ),
+        com.example.sync.MusicSearchResult(
+          id = "v1",
+          type = com.example.sync.MusicSearchResultType.VIDEO,
+          title = "Music Video",
+          subtitle = "Artist",
+          videoId = "v1",
+        ),
+        com.example.sync.MusicSearchResult(
+          id = "a1",
+          type = com.example.sync.MusicSearchResultType.ALBUM,
+          title = "Full Album",
+          subtitle = "Artist",
+          browseId = "MPREb_1",
+        ),
+        com.example.sync.MusicSearchResult(
+          id = "p1",
+          type = com.example.sync.MusicSearchResultType.PLAYLIST,
+          title = "Curated Playlist",
+          subtitle = "User",
+          browseId = "VL1",
+        ),
+      )
+
+    assertEquals(4, repo.filterSearchResultsForFilter(mixed, com.example.network.MusicSearchFilter.ALL).size)
+    val songsOnly = repo.filterSearchResultsForFilter(mixed, com.example.network.MusicSearchFilter.SONGS)
+    assertEquals(1, songsOnly.size)
+    assertEquals("s1", songsOnly.first().id)
+
+    val albumsOnly = repo.filterSearchResultsForFilter(mixed, com.example.network.MusicSearchFilter.ALBUMS)
+    assertEquals(1, albumsOnly.size)
+    assertEquals("a1", albumsOnly.first().id)
+
+    val playlistsOnly =
+      repo.filterSearchResultsForFilter(mixed, com.example.network.MusicSearchFilter.PLAYLISTS)
+    assertEquals(1, playlistsOnly.size)
+    assertEquals("p1", playlistsOnly.first().id)
+  }
+
+  @Test
+  fun webClientHtml_includesBlurColorsDeleteAllSwipeAndDesktopSplitScroll() {
+    val html = com.example.network.WebClientHtml.buildHtml(roomCode = "7K4M", wsPort = 8766, httpPort = 8765)
+    assertTrue(html.contains("/api/thumb"))
+    assertTrue(html.contains("Delete all"))
+    assertTrue(html.contains("attachSwipeRight"))
+    assertTrue(html.contains("Release to remove"))
+    assertTrue(html.contains("Release to queue"))
+    assertTrue(html.contains("bgArtA"))
+    assertTrue(html.contains("bgArtB"))
+    assertTrue(html.contains("extractDominantAccent"))
+    assertTrue(html.contains("body.in-room .page-shell"))
+    assertTrue(html.contains(".secondary-scroll"))
+    assertTrue(html.contains("primeAudioGestureOnly"))
+    assertTrue(html.contains("SILENT_WAV_URI"))
+    assertTrue(html.contains("REQUEST_CATCHUP"))
+    assertTrue(html.contains("HOST_PLAYBACK_SYNC"))
+    assertTrue(html.contains("cancelScheduledExecution"))
+    assertTrue(html.contains("isDesktopHost"))
+    assertTrue(html.contains("DEVICE_ERROR"))
+    assertTrue(html.contains("playbackRate"))
+    assertTrue(html.contains("preferVideo="))
+    assertTrue(html.contains("Retrying Host Relay"))
+    assertTrue(html.contains("X-Relay-Error"))
+  }
+
+  @Test
+  fun signatureCipher_parsesAndDeciphersWithKotlinFallback() {
+    val repo = YouTubeMusicRepository()
+    val parsed =
+      repo.parseSignatureCipher(
+        "s=ABCD1234&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D140"
+      )
+    assertNotNull(parsed)
+    assertEquals("ABCD1234", parsed?.sig)
+    assertEquals("sig", parsed?.sp)
+    assertEquals("https://rr1.googlevideo.com/videoplayback?itag=140", parsed?.url)
+
+    val fakeBaseJs =
+      """
+      var a=1,H={r:function(a){a.reverse()},s:function(a,b){a.splice(0,b)},w:function(a,b){var c=a[0];a[0]=a[b%a.length];a[b%a.length]=c}};
+      var S=function(a){a=a.split("");H.w(a,2);H.r(a);H.s(a,1);return a.join("")};
+      """.trimIndent()
+    // "abcdef": swap(2) -> "cbadef" -> reverse -> "fedabc" -> splice(1) -> "edabc"
+    val solved = YouTubeMusicRepository.decipherSignatureFallback(fakeBaseJs, "abcdef")
+    assertEquals("edabc", solved)
+
+    val modernBaseJs =
+      """
+      (function(g){
+      var k=function(x,s){return s};var nArr=[function(b){return b}];
+      if(a.set("alr","yes");c&&(c=k(42,decodeURIComponent(c)),a.set(b,encodeURIComponent(c))));
+      if(d.get("n"))&&(b=nArr[0](b));
+      })(_yt_player);
+      """.trimIndent()
+    val meta = YouTubeMusicRepository.extractCipherMetadata(modernBaseJs)
+    assertEquals("k", meta.sigFnName)
+    assertEquals(42, meta.sigConstArg)
+    assertEquals("nArr", meta.nFnVarName)
+    assertEquals(0, meta.nArrayIndex)
+    val hooked = YouTubeMusicRepository.injectClosureHooks(modernBaseJs, meta)
+    assertTrue(hooked.contains("window.__swSig=function(s){return k(42,s);}"))
+    assertTrue(hooked.contains("var __fn=nArr[0]"))
+
+    val orderedForSong =
+      repo.selectOrderedStreamCandidates(
+        videoId = "song1",
+        candidates =
+          listOf(
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 18,
+              url = "https://rr1.example.com/18.mp4",
+              mimeType = "video/mp4",
+              bitrate = 500000,
+              contentLength = 5000000L,
+              isMuxed = true,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 140,
+              url = "https://rr1.example.com/140.m4a",
+              mimeType = "audio/mp4",
+              bitrate = 128000,
+              contentLength = 1500000L,
+              isMuxed = false,
+            ),
+          ),
+        preferVideo = false,
+      )
+    assertEquals(140, orderedForSong.first().itag)
+
+    val orderedForVideo =
+      repo.selectOrderedStreamCandidates(
+        videoId = "vid1",
+        candidates = orderedForSong,
+        preferVideo = true,
+      )
+    assertEquals(18, orderedForVideo.first().itag)
+  }
+
+  @Test
+  fun streamCompatibility_filtersSurroundOpusMp4UmpAndValidatesMediaHeaders() {
+    val repo = YouTubeMusicRepository()
+    val filtered =
+      repo.selectOrderedStreamCandidates(
+        videoId = "songCompat",
+        candidates =
+          listOf(
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 258,
+              url = "https://rr1.example.com/audio_ec3.m4a",
+              mimeType = "audio/mp4; codecs=\"ec-3\"",
+              bitrate = 384000,
+              contentLength = 2000000L,
+              isMuxed = false,
+              audioChannels = 6,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 774,
+              url = "https://rr1.example.com/audio_opus_mp4.m4a",
+              mimeType = "audio/mp4; codecs=\"opus\"",
+              bitrate = 256000,
+              contentLength = 1800000L,
+              isMuxed = false,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 140,
+              url = "https://rr1.example.com/audio_ump.m4a?ump=1",
+              mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+              bitrate = 128000,
+              contentLength = 1200000L,
+              isMuxed = false,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 140,
+              url = "https://rr1.example.com/audio_dub.m4a",
+              mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+              bitrate = 128000,
+              contentLength = 1200000L,
+              isMuxed = false,
+              isDefaultAudioTrack = false,
+            ),
+            YouTubeMusicRepository.StreamFormatCandidate(
+              itag = 140,
+              url = "https://rr1.example.com/audio_main.m4a",
+              mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+              bitrate = 128000,
+              contentLength = 1200000L,
+              isMuxed = false,
+              isDefaultAudioTrack = true,
+            ),
+          ),
+        preferVideo = false,
+      )
+    assertEquals(2, filtered.size)
+    assertEquals("https://rr1.example.com/audio_main.m4a", filtered.first().url)
+
+    assertTrue(
+      repo.looksLikeValidMediaHeader(
+        byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 0, 0, 0, 0),
+        "audio/mp4",
+      )
+    )
+    assertTrue(
+      repo.looksLikeValidMediaHeader(
+        byteArrayOf(0x1A.toByte(), 0x45.toByte(), 0xDF.toByte(), 0xA3.toByte(), 0, 0, 0, 0),
+        "audio/webm",
+      )
+    )
+    assertFalse(repo.looksLikeValidMediaHeader("<html>blocked</html>".toByteArray(), "audio/mp4"))
+    assertFalse(repo.looksLikeValidMediaHeader("#EXTM3U\n#EXT-X-VERSION:3".toByteArray(), "video/mp4"))
+    assertFalse(repo.looksLikeValidMediaHeader("{\"error\":\"denied\"}".toByteArray(), "audio/mp4"))
+
+    val html = com.example.network.WebClientHtml.buildHtml(roomCode = "7K4M", wsPort = 8766, httpPort = 8765)
+    assertTrue(html.contains("fallbackMuxed=1"))
+    assertTrue(html.contains("Switching to MP4 fallback..."))
+  }
+
+  @Test
+  fun hostStreamBufferAndWebAudioFallback_serveRangesAndPreferBrowserFormats() {
+    val repo = YouTubeMusicRepository()
+    val candidates =
+      listOf(
+        YouTubeMusicRepository.StreamFormatCandidate(
+          itag = 140,
+          url = "https://rr1.example.com/audio.m4a",
+          mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+          bitrate = 128000,
+          contentLength = 500000L,
+          isMuxed = false,
+        ),
+        YouTubeMusicRepository.StreamFormatCandidate(
+          itag = 251,
+          url = "https://rr1.example.com/audio.webm",
+          mimeType = "audio/webm; codecs=\"opus\"",
+          bitrate = 160000,
+          contentLength = 450000L,
+          isMuxed = false,
+        ),
+      )
+
+    val webmFirst =
+      repo.selectOrderedStreamCandidates(
+        videoId = "songWebm",
+        candidates = candidates,
+        preferVideo = false,
+        preferWebm = true,
+      )
+    assertEquals(251, webmFirst.first().itag)
+
+    val muxedOnlyEmpty =
+      repo.selectOrderedStreamCandidates(
+        videoId = "songWebm",
+        candidates = candidates,
+        preferVideo = true,
+        requireMuxed = true,
+      )
+    assertTrue(muxedOnlyEmpty.isEmpty())
+
+    val tmpDir = java.nio.file.Files.createTempDirectory("sw_buf_test").toFile()
+    try {
+      val payload = ByteArray(64) { i -> (i + 10).toByte() }
+      val stream =
+        com.example.network.DirectMediaStream(
+          videoId = "buf1",
+          url = "https://rr1.example.com/test.mp4",
+          mimeType = "audio/mp4",
+          contentLength = payload.size.toLong(),
+          userAgent = "SyncWaveTest/1.0",
+          isMuxed = false,
+        )
+      val buffer =
+        com.example.network.HostStreamBuffer(
+          cacheDir = tmpDir,
+          opener = { _, _, _, _ ->
+            okhttp3.Response.Builder()
+              .request(okhttp3.Request.Builder().url(stream.url).build())
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .header("Content-Type", "audio/mp4")
+              .header("Content-Length", payload.size.toString())
+              .body(okhttp3.ResponseBody.create(null, payload))
+              .build()
+          },
+        )
+      assertNull(buffer.parseRangeHeader(null))
+      val openRange = buffer.parseRangeHeader("bytes=0-")
+      assertEquals(0L, openRange?.start)
+      assertNull(openRange?.endInclusive)
+      val boundedRange = buffer.parseRangeHeader("bytes=4-19")
+      assertEquals(4L, boundedRange?.start)
+      assertEquals(19L, boundedRange?.endInclusive)
+
+      val session = buffer.startOrGetSession("buf1:test", stream)
+      assertTrue(buffer.awaitInitialReady(session, timeoutMs = 3_000L))
+      val out = java.io.ByteArrayOutputStream()
+      assertTrue(buffer.tryServeFromBuffer(session, boundedRange, isHead = false, isServerRunning = { true }, out = out))
+      val httpText = out.toString("ISO_8859_1")
+      assertTrue(httpText.contains("HTTP/1.1 206 Partial Content"))
+      assertTrue(httpText.contains("Content-Range: bytes 4-19/64"))
+      val rawBytes = out.toByteArray()
+      val headerEnd = httpText.indexOf("\r\n\r\n") + 4
+      val bodySlice = rawBytes.copyOfRange(headerEnd, rawBytes.size)
+      assertEquals(16, bodySlice.size)
+      assertEquals(payload[4], bodySlice[0])
+      assertEquals(payload[19], bodySlice[15])
+      buffer.clearAll()
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+
+    val html = com.example.network.WebClientHtml.buildHtml(roomCode = "7K4M", wsPort = 8766, httpPort = 8765)
+    assertTrue(html.contains("&webm=1"))
+    assertTrue(html.contains("activateWebAudioEngine"))
+    assertTrue(html.contains("decodeAudioData"))
+    assertTrue(html.contains("nativeUnlockPromise"))
+    assertTrue(html.contains("AbortError"))
+    assertTrue(html.contains("tryYouTubeEmbedFallback"))
+    assertTrue(html.contains("ytFallbackTriedForVideo"))
+  }
+
+  @Test
+  fun cipherMetadata_handlesStringTableObfuscatedBaseJs() {
+    val padding = "tok_".repeat(120)
+    val tableContent = "${padding}foo}alr}yes}n}}enhanced_except_xyz"
+    val obfuscatedBaseJs =
+      """
+      (function(g){
+      var P="$tableContent".split("}");
+      var qz=function(x,s){s=s.split(P[4]);return s.join("")};
+      var nFn=function(a){try{return a}catch(e){return P[5]+a}};
+      a.set(P[1],P[2]);c&&(c=qz(19,decodeURIComponent(c)),a.set(b,encodeURIComponent(c)));
+      if(d.get(P[3]))&&(b=nFn(b));
+      })(_yt_player);
+      """.trimIndent()
+
+    val table = YouTubeMusicRepository.extractJsStringTable(obfuscatedBaseJs)
+    assertNotNull(table)
+    assertEquals("P", table?.varName)
+    assertEquals("alr", table?.tokens?.getOrNull(1))
+    assertEquals("n", table?.tokens?.getOrNull(3))
+    assertEquals("", table?.tokens?.getOrNull(4))
+    assertTrue(table?.tokens?.getOrNull(5)?.startsWith("enhanced_except_") == true)
+
+    val meta = YouTubeMusicRepository.extractCipherMetadata(obfuscatedBaseJs)
+    assertEquals("qz", meta.sigFnName)
+    assertEquals(19, meta.sigConstArg)
+    assertEquals("nFn", meta.nFnVarName)
+    assertNull(meta.nArrayIndex)
+
+    val hooked = YouTubeMusicRepository.injectClosureHooks(obfuscatedBaseJs, meta)
+    assertTrue(hooked.contains("window.__swSig=function(s){return qz(19,s);}"))
+    assertTrue(hooked.contains("var __fn=nFn;if(typeof __fn==='function'){window.__swN=__fn;}"))
+
+    // Also verify enhanced_except_ fallback when .get(n) pattern isn't matched directly
+    val enhancedOnlyBaseJs =
+      """
+      (function(g){
+      var T="${padding}alpha}alr}".split("}");
+      var decSig=function(x,s){return s};
+      var myN=function(a){if(a.indexOf("test")>=0)return "enhanced_except_1234";return a};
+      encodeURIComponent(decSig(7,decodeURIComponent(x)));
+      })(_yt_player);
+      """.trimIndent()
+    val enhancedMeta = YouTubeMusicRepository.extractCipherMetadata(enhancedOnlyBaseJs)
+    assertEquals("decSig", enhancedMeta.sigFnName)
+    assertEquals(7, enhancedMeta.sigConstArg)
+    assertEquals("myN", enhancedMeta.nFnVarName)
+  }
 }

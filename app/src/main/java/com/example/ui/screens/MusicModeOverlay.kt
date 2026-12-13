@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -53,6 +54,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -89,6 +91,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -436,6 +439,7 @@ fun FloatingMusicPill(
 fun MusicModeSheet(
   uiState: SyncWaveUiState,
   morphProgress: Float,
+  prewarmedBackdrop: ImageBitmap? = null,
   onSetVideoFullscreen: (Boolean) -> Unit,
   onReportVideoSlotBounds: (Rect) -> Unit,
   onReportHeroExpanded: (Boolean) -> Unit,
@@ -480,26 +484,33 @@ fun MusicModeSheet(
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(480f)
     val pMorph = morphProgress.coerceIn(0f, 1f)
-    val sheetCornerDp = (38f * (1f - pMorph)).dp
-    val sheetSidePaddingDp = (16f * (1f - pMorph)).dp
-    val translateY = (1f - pMorph) * (containerHeightPx - with(density) { 98.dp.toPx() })
-    val sheetAlpha = (pMorph * 2.2f).coerceIn(0f, 1f)
-    val contentRevealAlpha = ((pMorph - 0.18f) / 0.82f).coerceIn(0f, 1f)
+    val cornerPx = with(density) { (36f * (1f - pMorph)).dp.toPx() }
+    val translateY = (1f - pMorph) * (containerHeightPx - with(density) { 94.dp.toPx() })
+    val sheetScaleX = 0.94f + 0.06f * pMorph
+    val sheetScaleY = 0.96f + 0.04f * pMorph
+    val sheetAlpha = (pMorph * 2.5f).coerceIn(0f, 1f)
+    val contentRevealAlpha = ((pMorph - 0.10f) / 0.90f).coerceIn(0f, 1f)
 
     Box(
       modifier =
         Modifier.fillMaxSize()
-          .padding(horizontal = sheetSidePaddingDp)
           .graphicsLayer {
             translationY = translateY
+            scaleX = sheetScaleX
+            scaleY = sheetScaleY
+            transformOrigin = TransformOrigin(0.5f, 1f)
             alpha = sheetAlpha
+            if (cornerPx > 0.5f) {
+              shape = RoundedCornerShape(cornerPx)
+              clip = true
+            }
           }
-          .clip(RoundedCornerShape(sheetCornerDp))
           .background(Color(0xFF0A1118)),
     ) {
-      // 100% opaque blurred artwork/thumbnail backdrop
+      // 100% opaque pre-warmed blurred artwork/thumbnail backdrop
       BlurredArtworkBackdrop(
         imageUrl = track?.thumbnailUrl,
+        prewarmedBitmap = prewarmedBackdrop,
         modifier = Modifier.fillMaxSize(),
       )
 
@@ -586,87 +597,88 @@ fun MusicModeSheet(
           val expandedHeroAlpha = (1f - (p * 1.85f)).coerceIn(0f, 1f)
           val compactMiniAlpha = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
 
-          // 1A. Compact Mini-Header (when Queue is expanded)
-          if (compactMiniAlpha > 0.01f) {
-            Row(
+          // 1A. Compact Mini-Header (always composed to avoid mid-drag layout stutter)
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .height(with(density) { miniHeaderHeightPx.toDp() })
+                .align(Alignment.TopStart)
+                .graphicsLayer {
+                  alpha = compactMiniAlpha
+                  translationY = (1f - compactMiniAlpha) * -12f
+                },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+          ) {
+            Box(
               modifier =
-                Modifier.fillMaxWidth()
-                  .height(with(density) { miniHeaderHeightPx.toDp() })
-                  .align(Alignment.TopStart)
-                  .graphicsLayer { alpha = compactMiniAlpha },
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-              Box(
-                modifier =
-                  Modifier.size(if (isVideoTrack) 72.dp else 56.dp, 56.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color.White.copy(alpha = 0.12f))
-                    .onGloballyPositioned { coords ->
-                      if (isVideoTrack && p >= 0.45f) {
-                        onReportVideoSlotBounds(coords.boundsInRoot())
-                      }
-                    },
-                contentAlignment = Alignment.Center,
-              ) {
-                if (!track?.thumbnailUrl.isNullOrBlank()) {
-                  AsyncImage(
-                    model = remember(track?.thumbnailUrl) { buildTrimmedArtworkRequest(context, track?.thumbnailUrl) },
-                    contentDescription = "Track cover",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                  )
-                } else {
-                  Icon(
-                    imageVector = Icons.Default.MusicNote,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.8f),
-                  )
-                }
-              }
-
-              Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-              ) {
-                FadedEdgeMarqueeText(
-                  text = track?.title ?: "No Track Loaded",
-                  style = MaterialTheme.typography.titleMedium,
-                  fontWeight = FontWeight.Bold,
-                  color = Color.White,
-                )
-                FadedEdgeMarqueeText(
-                  text =
-                    track?.artist?.takeIf { it.isNotBlank() }
-                      ?: track?.submittedBy?.let { "Added by $it" }
-                      ?: "SyncWave",
-                  style = MaterialTheme.typography.bodyMedium,
-                  fontWeight = FontWeight.Normal,
-                  color = Color.White.copy(alpha = 0.72f),
-                )
-              }
-
-              if (isVideoTrack) {
-                IconButton(
-                  onClick = {
-                    haptics.confirm()
-                    onSetVideoFullscreen(true)
+                Modifier.size(if (isVideoTrack) 72.dp else 56.dp, 56.dp)
+                  .clip(RoundedCornerShape(14.dp))
+                  .background(Color.White.copy(alpha = 0.12f))
+                  .onGloballyPositioned { coords ->
+                    if (isVideoTrack && p >= 0.45f) {
+                      onReportVideoSlotBounds(coords.boundsInRoot())
+                    }
                   },
-                  modifier = Modifier.size(48.dp),
-                ) {
-                  Icon(
-                    imageVector = Icons.Default.Fullscreen,
-                    contentDescription = "Expand video fullscreen",
-                    tint = Color.White,
-                  )
-                }
+              contentAlignment = Alignment.Center,
+            ) {
+              if (!track?.thumbnailUrl.isNullOrBlank()) {
+                AsyncImage(
+                  model = remember(track?.thumbnailUrl) { buildTrimmedArtworkRequest(context, track?.thumbnailUrl) },
+                  contentDescription = "Track cover",
+                  contentScale = ContentScale.Crop,
+                  modifier = Modifier.fillMaxSize(),
+                )
+              } else {
+                Icon(
+                  imageVector = Icons.Default.MusicNote,
+                  contentDescription = null,
+                  tint = Color.White.copy(alpha = 0.8f),
+                )
+              }
+            }
+
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              FadedEdgeMarqueeText(
+                text = track?.title ?: "No Track Loaded",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+              )
+              FadedEdgeMarqueeText(
+                text =
+                  track?.artist?.takeIf { it.isNotBlank() }
+                    ?: track?.submittedBy?.let { "Added by $it" }
+                    ?: "SyncWave",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Normal,
+                color = Color.White.copy(alpha = 0.72f),
+              )
+            }
+
+            if (isVideoTrack && compactMiniAlpha > 0.25f) {
+              IconButton(
+                onClick = {
+                  haptics.confirm()
+                  onSetVideoFullscreen(true)
+                },
+                modifier = Modifier.size(48.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Fullscreen,
+                  contentDescription = "Expand video fullscreen",
+                  tint = Color.White,
+                )
               }
             }
           }
 
-          // 1B. Hero Cover Artwork / Live Video Container with Track Swipe & Pill/Fullscreen Swipes
-          if (expandedHeroAlpha > 0.01f) {
-            val heroAreaBottomDp = with(density) { (bodyHeightPx - transportTopY).toDp() }
+          // 1B. Hero Cover Artwork / Live Video Container with GPU-only fade/scale (zero per-frame relayout)
+          run {
+            val restingBottomDp = with(density) { (handleHeightPx + transportHeightPx).toDp() }
             val heroHorizontalOffset = remember { Animatable(0f) }
             val horizontalTriggerPx = with(density) { 36.dp.toPx() }
             val maxElasticHeroX = with(density) { 128.dp.toPx() }
@@ -675,11 +687,13 @@ fun MusicModeSheet(
             Column(
               modifier =
                 Modifier.fillMaxSize()
-                  .padding(bottom = heroAreaBottomDp)
+                  .padding(bottom = restingBottomDp)
                   .graphicsLayer {
                     alpha = expandedHeroAlpha
-                    scaleX = 0.92f + 0.08f * expandedHeroAlpha
-                    scaleY = 0.92f + 0.08f * expandedHeroAlpha
+                    val s = 0.90f + 0.10f * expandedHeroAlpha
+                    scaleX = s
+                    scaleY = s
+                    translationY = -p * 28f
                   },
               horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -922,6 +936,7 @@ fun MusicModeSheet(
                       index = 0,
                       item = sug,
                       isDragged = false,
+                      allowSwipeRemove = false,
                       onPlay = {
                         haptics.confirm()
                         onPlayNext()
@@ -1288,78 +1303,215 @@ private fun MusicModeQueueItemRow(
   index: Int,
   item: QueueItem,
   isDragged: Boolean,
+  allowSwipeRemove: Boolean = true,
   onPlay: () -> Unit,
   onRemove: () -> Unit,
 ) {
   val context = LocalContext.current
-  Surface(
-    color =
-      if (isDragged) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
-      else Color.White.copy(alpha = 0.10f),
-    shape = RoundedCornerShape(16.dp),
+  val density = LocalDensity.current
+  val haptics = rememberSyncHaptics()
+  val scope = rememberCoroutineScope()
+
+  val rowShape = RoundedCornerShape(16.dp)
+  val maxElasticPullPx = with(density) { 104.dp.toPx() }
+  val armThresholdPx = with(density) { 40.dp.toPx() }
+  val dragOffset = remember(item.queueItemId) { Animatable(0f) }
+  var isArmed by remember(item.queueItemId) { mutableStateOf(false) }
+
+  val pullFraction = (dragOffset.value / maxElasticPullPx).coerceIn(0f, 1f)
+  val pillVisible = allowSwipeRemove && !isDragged && dragOffset.value > 2f
+
+  Box(
     modifier =
       Modifier.fillMaxWidth()
-        .testTag("music_mode_queue_item_$index")
-        .clickable(enabled = !isDragged) { onPlay() },
+        .height(IntrinsicSize.Min)
+        .clip(rowShape)
+        .testTag("music_mode_queue_item_$index"),
   ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-      AsyncImage(
-        model = remember(item.thumbnailUrl) { buildTrimmedArtworkRequest(context, item.thumbnailUrl) },
-        contentDescription = "Artwork for ${item.title}",
-        contentScale = ContentScale.Crop,
+    if (pillVisible) {
+      Box(
         modifier =
-          Modifier.size(46.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color.White.copy(alpha = 0.1f)),
-      )
-
-      Column(
-        modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+          Modifier.fillMaxWidth()
+            .fillMaxHeight()
+            .background(
+              if (isArmed) MaterialTheme.colorScheme.errorContainer
+              else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+            )
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.CenterStart,
       ) {
-        FadedEdgeMarqueeText(
-          text = item.title,
-          style = MaterialTheme.typography.bodyLarge,
-          fontWeight = FontWeight.SemiBold,
+        Surface(
           color =
-            if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-            else Color.White,
-        )
-        FadedEdgeMarqueeText(
-          text = item.artist.ifBlank { item.addedBy.ifBlank { "Queued" } },
-          style = MaterialTheme.typography.bodySmall,
-          fontWeight = FontWeight.Normal,
-          color =
-            if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-            else Color.White.copy(alpha = 0.65f),
-        )
+            if (isArmed) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.error.copy(alpha = 0.28f),
+          shape = CircleShape,
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.DeleteSweep,
+              contentDescription = null,
+              tint =
+                if (isArmed) MaterialTheme.colorScheme.onError
+                else MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = if (isArmed) "Release to remove" else "Swipe right to remove",
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Bold,
+              color =
+                if (isArmed) MaterialTheme.colorScheme.onError
+                else MaterialTheme.colorScheme.onErrorContainer,
+            )
+          }
+        }
       }
+    }
 
-      Icon(
-        imageVector = Icons.Default.DragHandle,
-        contentDescription = "Hold 0.5 seconds and drag to reorder",
-        tint =
-          if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-          else Color.White.copy(alpha = 0.58f),
-        modifier = Modifier.padding(horizontal = 4.dp).size(22.dp),
-      )
+    Surface(
+      color =
+        if (isDragged) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+        else Color.White.copy(alpha = 0.12f),
+      shape = rowShape,
+      modifier =
+        Modifier.fillMaxWidth()
+          .offset { IntOffset(dragOffset.value.roundToInt(), 0) }
+          .graphicsLayer {
+            scaleX = 1f + 0.04f * pullFraction
+            transformOrigin = TransformOrigin(0f, 0.5f)
+          }
+          .pointerInput(item.queueItemId, isDragged, allowSwipeRemove) {
+            if (isDragged || !allowSwipeRemove) return@pointerInput
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+              val down = awaitFirstDown(requireUnconsumed = false)
+              val velocityTracker = VelocityTracker()
+              var totalX = 0f
+              var totalY = 0f
+              var lockedHorizontal = false
+              var rejectedAsVertical = false
+              var armedLocal = false
 
-      IconButton(
-        onClick = onRemove,
-        modifier = Modifier.minimumInteractiveComponentSize().size(36.dp),
+              while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) break
+                val delta = change.positionChange()
+                totalX += delta.x
+                totalY += delta.y
+
+                if (!lockedHorizontal && !rejectedAsVertical) {
+                  if (abs(totalY) > touchSlop && abs(totalY) > abs(totalX)) {
+                    rejectedAsVertical = true
+                    break
+                  }
+                  if (totalX > touchSlop * 0.8f && totalX > abs(totalY)) {
+                    lockedHorizontal = true
+                    velocityTracker.resetTracking()
+                    velocityTracker.addPointerInputChange(change)
+                    change.consume()
+                  }
+                } else if (lockedHorizontal) {
+                  velocityTracker.addPointerInputChange(change)
+                  change.consume()
+                  val rawPositive = totalX.coerceAtLeast(0f)
+                  val elasticDx = maxElasticPullPx * tanh(rawPositive / (maxElasticPullPx * 0.82f))
+                  scope.launch { dragOffset.snapTo(elasticDx) }
+                  val nowArmed = elasticDx >= armThresholdPx
+                  if (nowArmed != armedLocal) {
+                    armedLocal = nowArmed
+                    isArmed = nowArmed
+                    if (nowArmed) haptics.segmentTick() else haptics.tap()
+                  }
+                }
+              }
+
+              if (lockedHorizontal) {
+                val vx = velocityTracker.calculateVelocity().x
+                val shouldRemove = isArmed || (dragOffset.value > 24f && vx > 340f)
+                isArmed = false
+                if (shouldRemove) {
+                  if (!armedLocal) haptics.confirm()
+                  onRemove()
+                }
+                scope.launch {
+                  dragOffset.animateTo(
+                    targetValue = 0f,
+                    animationSpec =
+                      spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                      ),
+                  )
+                }
+              }
+            }
+          }
+          .clickable(enabled = !isDragged && dragOffset.value < 6f) { onPlay() },
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
+        AsyncImage(
+          model = remember(item.thumbnailUrl) { buildTrimmedArtworkRequest(context, item.thumbnailUrl) },
+          contentDescription = "Artwork for ${item.title}",
+          contentScale = ContentScale.Crop,
+          modifier =
+            Modifier.size(46.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .background(Color.White.copy(alpha = 0.1f)),
+        )
+
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          FadedEdgeMarqueeText(
+            text = item.title,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            color =
+              if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
+              else Color.White,
+          )
+          FadedEdgeMarqueeText(
+            text = item.artist.ifBlank { item.addedBy.ifBlank { "Queued" } },
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Normal,
+            color =
+              if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+              else Color.White.copy(alpha = 0.65f),
+          )
+        }
+
         Icon(
-          imageVector = Icons.Default.Close,
-          contentDescription = "Remove track",
+          imageVector = Icons.Default.DragHandle,
+          contentDescription = "Hold 0.5 seconds and drag to reorder",
           tint =
             if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
-            else Color.White.copy(alpha = 0.6f),
-          modifier = Modifier.size(18.dp),
+            else Color.White.copy(alpha = 0.58f),
+          modifier = Modifier.padding(horizontal = 4.dp).size(22.dp),
         )
+
+        IconButton(
+          onClick = onRemove,
+          modifier = Modifier.minimumInteractiveComponentSize().size(36.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.Close,
+            contentDescription = "Remove track",
+            tint =
+              if (isDragged) MaterialTheme.colorScheme.onPrimaryContainer
+              else Color.White.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp),
+          )
+        }
       }
     }
   }
@@ -2019,18 +2171,23 @@ fun LandscapeVideoFullscreenControlsOverlay(
 @Composable
 private fun BlurredArtworkBackdrop(
   imageUrl: String?,
+  prewarmedBitmap: ImageBitmap? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
   val surfaceTint = MaterialTheme.colorScheme.primaryContainer
-  var blurredBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+  var localBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
 
-  LaunchedEffect(imageUrl) {
-    if (imageUrl.isNullOrBlank()) {
-      blurredBitmap = null
+  LaunchedEffect(imageUrl, prewarmedBitmap) {
+    if (prewarmedBitmap != null) {
+      localBitmap = prewarmedBitmap
       return@LaunchedEffect
     }
-    blurredBitmap =
+    if (imageUrl.isNullOrBlank()) {
+      localBitmap = null
+      return@LaunchedEffect
+    }
+    localBitmap =
       withContext(Dispatchers.IO) {
         runCatching {
           val loader = ImageLoader(context)
@@ -2050,9 +2207,10 @@ private fun BlurredArtworkBackdrop(
       }
   }
 
+  val activeBitmap = prewarmedBitmap ?: localBitmap
   Box(modifier = modifier.background(Color(0xFF0A141E))) {
     AnimatedContent(
-      targetState = blurredBitmap,
+      targetState = activeBitmap,
       transitionSpec = {
         fadeIn(tween(550, easing = FastOutSlowInEasing)) togetherWith
           fadeOut(tween(550, easing = FastOutSlowInEasing))

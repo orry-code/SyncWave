@@ -23,11 +23,23 @@ data class PlayerProgress(
   val timestampMs: Long = System.currentTimeMillis(),
 )
 
+data class InterceptedMediaStream(
+  val videoId: String,
+  val url: String,
+  val mimeType: String,
+  val userAgent: String,
+  val origin: String? = null,
+  val referer: String? = null,
+  val cookie: String? = null,
+)
+
 class YouTubeSyncBridge {
 
   private var webView: WebView? = null
   private var pendingPrimeVideoId: String? = null
   private var pendingCueVideoId: String? = null
+  @Volatile var currentActiveVideoId: String? = null
+    private set
 
   private val _isIframeReady = MutableStateFlow(false)
   val isIframeReady: StateFlow<Boolean> = _isIframeReady.asStateFlow()
@@ -37,6 +49,10 @@ class YouTubeSyncBridge {
 
   private val _videoEnded = MutableSharedFlow<String>(extraBufferCapacity = 8)
   val videoEnded: SharedFlow<String> = _videoEnded.asSharedFlow()
+
+  private val _interceptedStreams =
+    MutableSharedFlow<InterceptedMediaStream>(extraBufferCapacity = 16)
+  val interceptedStreams: SharedFlow<InterceptedMediaStream> = _interceptedStreams.asSharedFlow()
 
   private val _progress =
     MutableStateFlow(
@@ -65,11 +81,39 @@ class YouTubeSyncBridge {
     }
   }
 
+  fun notifyInterceptedStream(
+    videoId: String,
+    url: String,
+    mimeType: String,
+    headers: Map<String, String>,
+  ) {
+    val ua =
+      headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value.orEmpty()
+    val origin =
+      headers.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+    val referer =
+      headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+    val cookie =
+      headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+    _interceptedStreams.tryEmit(
+      InterceptedMediaStream(
+        videoId = videoId,
+        url = url,
+        mimeType = mimeType,
+        userAgent = ua,
+        origin = origin,
+        referer = referer,
+        cookie = cookie,
+      )
+    )
+  }
+
   fun unlockAudioInWebView() {
     evalJs("window.syncWaveUnlockAudio && window.syncWaveUnlockAudio();")
   }
 
   fun cuePreview(videoId: String) {
+    currentActiveVideoId = videoId
     if (!_isIframeReady.value || webView == null) {
       pendingCueVideoId = videoId
       return
@@ -80,6 +124,7 @@ class YouTubeSyncBridge {
   }
 
   fun primeVideo(videoId: String) {
+    currentActiveVideoId = videoId
     if (!_isIframeReady.value || webView == null) {
       pendingPrimeVideoId = videoId
       return

@@ -2,24 +2,33 @@ package com.example.network
 
 import com.example.sync.DeviceReadiness
 import com.example.sync.DeviceRole
+import com.example.sync.ParsedYouTubeLink
 import com.example.sync.QueueItem
 import com.example.sync.RoomMember
 import com.example.sync.RoomSnapshot
 import com.example.sync.ScheduledActionType
 import com.example.sync.ScheduledCommand
 import com.example.sync.TrackInfo
+import com.example.sync.YouTubeUrlParser
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.java_websocket.WebSocket
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.WebSocketServer
@@ -30,6 +39,7 @@ class SyncRoomServer(
   val roomCode: String,
   val wsPort: Int,
   val httpPort: Int,
+  private val ytMusicRepo: YouTubeMusicRepository = YouTubeMusicRepository(),
 ) {
   private val members = ConcurrentHashMap<WebSocket, RoomMember>()
   private val queue = mutableListOf<QueueItem>()
@@ -56,6 +66,7 @@ class SyncRoomServer(
   val snapshot: StateFlow<RoomSnapshot> = _snapshot.asStateFlow()
 
   private val running = AtomicBoolean(false)
+  private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val serverReadyDeferred = CompletableDeferred<Unit>()
   private var httpServerSocket: ServerSocket? = null
   private var httpThread: Thread? = null
@@ -226,6 +237,7 @@ class SyncRoomServer(
     runCatching { wsServer.stop(500) }
     runCatching { httpServerSocket?.close() }
     httpThread?.interrupt()
+    serverScope.cancel()
   }
 
   private fun startHttpServer() {
@@ -235,7 +247,7 @@ class SyncRoomServer(
           val server = ServerSocket(httpPort)
           server.reuseAddress = true
           httpServerSocket = server
-          val html = WebClientHtml.buildHtml(roomCode = roomCode, wsPort = wsPort)
+          val html = WebClientHtml.buildHtml(roomCode = roomCode, wsPort = wsPort, httpPort = httpPort)
           val htmlBytes = html.toByteArray(StandardCharsets.UTF_8)
           while (running.get() && !server.isClosed) {
             val socket = server.accept()
@@ -243,19 +255,50 @@ class SyncRoomServer(
               socket.use { s ->
                 runCatching {
                   val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                  val requestLine = reader.readLine()?.trim().orEmpty()
+                  if (requestLine.isEmpty()) return@runCatching
+                  val requestHeaders = mutableMapOf<String, String>()
                   var line = reader.readLine()
                   while (!line.isNullOrEmpty()) {
+                    val colonIdx = line.indexOf(':')
+                    if (colonIdx > 0) {
+                      val key = line.substring(0, colonIdx).trim().lowercase()
+                      val value = line.substring(colonIdx + 1).trim()
+                      requestHeaders[key] = value
+                    }
                     line = reader.readLine()
                   }
+                  val parts = requestLine.split(" ")
+                  val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+                  val rawTarget = parts.getOrNull(1) ?: "/"
+                  val path = rawTarget.substringBefore('?')
+                  val queryParams = parseHttpQuery(rawTarget.substringAfter('?', ""))
                   val out = s.getOutputStream()
-                  val header =
-                    "HTTP/1.1 200 OK\r\n" +
-                      "Content-Type: text/html; charset=utf-8\r\n" +
-                      "Content-Length: ${htmlBytes.size}\r\n" +
-                      "Connection: close\r\n\r\n"
-                  out.write(header.toByteArray(StandardCharsets.UTF_8))
-                  out.write(htmlBytes)
-                  out.flush()
+
+                  when (path) {
+                    "/api/search" -> {
+                      val body = handleHttpSearch(queryParams)
+                      writeHttpResponse(out, "application/json; charset=utf-8", body)
+                    }
+                    "/api/resolve" -> {
+                      val body = handleHttpResolve(queryParams)
+                      writeHttpResponse(out, "application/json; charset=utf-8", body)
+                    }
+                    "/api/stream" -> {
+                      handleHttpStream(
+                        params = queryParams,
+                        requestHeaders = requestHeaders,
+                        isHead = method == "HEAD",
+                        out = out,
+                      )
+                    }
+                    "/api/thumb" -> {
+                      handleHttpThumb(params = queryParams, out = out)
+                    }
+                    else -> {
+                      writeHttpResponse(out, "text/html; charset=utf-8", htmlBytes)
+                    }
+                  }
                 }
               }
             }.start()
@@ -268,6 +311,364 @@ class SyncRoomServer(
         isDaemon = true
         start()
       }
+  }
+
+  private fun writeHttpResponse(
+    out: java.io.OutputStream,
+    contentType: String,
+    bodyBytes: ByteArray,
+    statusLine: String = "200 OK",
+    cacheControl: String = "no-store",
+    extraHeaders: Map<String, String> = emptyMap(),
+  ) {
+    val header =
+      buildString {
+        append("HTTP/1.1 ").append(statusLine).append("\r\n")
+        append("Content-Type: ").append(contentType).append("\r\n")
+        append("Cache-Control: ").append(cacheControl).append("\r\n")
+        append("Access-Control-Allow-Origin: *\r\n")
+        append("Access-Control-Expose-Headers: X-Relay-Error\r\n")
+        extraHeaders.forEach { (k, v) ->
+          append(k).append(": ").append(v.replace("\r", " ").replace("\n", " ")).append("\r\n")
+        }
+        append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+        append("Connection: close\r\n\r\n")
+      }
+    out.write(header.toByteArray(StandardCharsets.UTF_8))
+    out.write(bodyBytes)
+    out.flush()
+  }
+
+  private fun handleHttpThumb(
+    params: Map<String, String>,
+    out: java.io.OutputStream,
+  ) {
+    val rawUrl = params["url"].orEmpty().trim()
+    val fetched = runBlocking { ytMusicRepo.fetchThumbnailBytes(rawUrl) }
+    if (fetched == null) {
+      writeHttpResponse(
+        out,
+        "text/plain; charset=utf-8",
+        ByteArray(0),
+        statusLine = "404 Not Found",
+      )
+      return
+    }
+    val (bytes, contentType) = fetched
+    writeHttpResponse(
+      out = out,
+      contentType = contentType,
+      bodyBytes = bytes,
+      statusLine = "200 OK",
+      cacheControl = "public, max-age=3600",
+    )
+  }
+
+  private fun handleHttpStream(
+    params: Map<String, String>,
+    requestHeaders: Map<String, String>,
+    isHead: Boolean,
+    out: java.io.OutputStream,
+  ) {
+    val videoId = params["videoId"].orEmpty().trim()
+    if (videoId.isBlank()) {
+      writeHttpResponse(
+        out,
+        "application/json; charset=utf-8",
+        """{"error":"Missing videoId"}""".toByteArray(StandardCharsets.UTF_8),
+        statusLine = "400 Bad Request",
+      )
+      return
+    }
+    val rangeHeader = requestHeaders["range"]
+    val upstreamRange = if (isHead) (rangeHeader ?: "bytes=0-0") else rangeHeader
+    val forceMuxed = params["fallbackMuxed"] == "1"
+    val preferVideo =
+      forceMuxed || params["preferVideo"] == "1" || (params["preferVideo"] == null && currentTrack?.isVideo == true)
+    val preferWebm = !preferVideo && params["webm"] == "1"
+    val forceRefresh = params["refresh"] == "1"
+    var stream = runBlocking {
+      ytMusicRepo.fetchDirectPlayableStream(
+        videoId = videoId,
+        preferVideo = preferVideo,
+        forceRefresh = forceRefresh,
+        preferWebm = preferWebm,
+        requireMuxed = forceMuxed,
+      )
+    }
+    if (stream == null) {
+      val reason =
+        ytMusicRepo.getLastStreamError(videoId) ?: "No direct YouTube stream available"
+      val errJson = JSONObject().put("error", reason).toString()
+      writeHttpResponse(
+        out,
+        "application/json; charset=utf-8",
+        errJson.toByteArray(StandardCharsets.UTF_8),
+        statusLine = "502 Bad Gateway",
+        extraHeaders = mapOf("X-Relay-Error" to reason),
+      )
+      return
+    }
+
+    val buffer = ytMusicRepo.streamBuffer
+    if (buffer != null) {
+      val parsedRange = buffer.parseRangeHeader(rangeHeader)
+      val bufKey = ytMusicRepo.streamCacheKey(videoId, preferVideo, preferWebm, forceMuxed)
+      var session = buffer.startOrGetSession(bufKey, stream)
+      var ready = buffer.awaitInitialReady(session)
+      if (!ready && session.failedReason != null) {
+        ytMusicRepo.invalidateDirectStream(videoId)
+        stream = runBlocking {
+          ytMusicRepo.fetchDirectPlayableStream(
+            videoId = videoId,
+            preferVideo = preferVideo,
+            forceRefresh = true,
+            preferWebm = preferWebm,
+            requireMuxed = forceMuxed,
+          )
+        }
+        if (stream != null) {
+          session = buffer.startOrGetSession(bufKey, stream)
+          ready = buffer.awaitInitialReady(session)
+        }
+      }
+      if (ready && buffer.tryServeFromBuffer(session, parsedRange, isHead, { running.get() }, out)) {
+        return
+      }
+    }
+
+    if (stream == null) {
+      val reason = ytMusicRepo.getLastStreamError(videoId) ?: "No direct YouTube stream available"
+      val errJson = JSONObject().put("error", reason).toString()
+      writeHttpResponse(
+        out,
+        "application/json; charset=utf-8",
+        errJson.toByteArray(StandardCharsets.UTF_8),
+        statusLine = "502 Bad Gateway",
+        extraHeaders = mapOf("X-Relay-Error" to reason),
+      )
+      return
+    }
+
+    var upstream = runCatching {
+      ytMusicRepo.openDirectStreamResponse(
+        stream = stream,
+        rangeHeader = upstreamRange,
+        isHead = false,
+        useProbeClient = isHead,
+      )
+    }.getOrNull()
+
+    if (upstream == null || (!upstream.isSuccessful && upstream.code != 416)) {
+      upstream?.close()
+      ytMusicRepo.invalidateDirectStream(videoId)
+      stream = runBlocking {
+        ytMusicRepo.fetchDirectPlayableStream(
+          videoId = videoId,
+          preferVideo = preferVideo,
+          forceRefresh = true,
+          preferWebm = preferWebm,
+          requireMuxed = forceMuxed,
+        )
+      }
+      if (stream != null) {
+        upstream = runCatching {
+          ytMusicRepo.openDirectStreamResponse(
+            stream = stream,
+            rangeHeader = upstreamRange,
+            isHead = false,
+            useProbeClient = isHead,
+          )
+        }.getOrNull()
+      }
+    }
+
+    if (upstream == null || (!upstream.isSuccessful && upstream.code != 416)) {
+      val code = upstream?.code
+      upstream?.close()
+      val reason =
+        ytMusicRepo.getLastStreamError(videoId)
+          ?: if (code != null) "Upstream media HTTP $code" else "Upstream media fetch failed"
+      val errJson = JSONObject().put("error", reason).toString()
+      writeHttpResponse(
+        out,
+        "application/json; charset=utf-8",
+        errJson.toByteArray(StandardCharsets.UTF_8),
+        statusLine = "502 Bad Gateway",
+        extraHeaders = mapOf("X-Relay-Error" to reason),
+      )
+      return
+    }
+
+    upstream.use { resp ->
+      val code = resp.code
+      val upstreamContentRange = resp.header("Content-Range")
+      val parsedTotalFromRange =
+        upstreamContentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+      val statusText =
+        when {
+          isHead && rangeHeader == null && resp.isSuccessful -> "200 OK"
+          code == 206 -> "206 Partial Content"
+          code == 200 -> "200 OK"
+          code == 416 -> "416 Range Not Satisfiable"
+          else -> "$code ${resp.message.ifBlank { "Error" }}"
+        }
+      val rawUpstreamCt = resp.header("Content-Type")?.trim().orEmpty()
+      val contentType =
+        if (rawUpstreamCt.startsWith("audio/", ignoreCase = true) ||
+            rawUpstreamCt.startsWith("video/", ignoreCase = true)
+        ) {
+          rawUpstreamCt
+        } else {
+          stream?.mimeType ?: "video/mp4"
+        }
+      val contentRange =
+        if (isHead && rangeHeader == null) null else upstreamContentRange
+      val contentLength =
+        if (isHead && rangeHeader == null) {
+          (parsedTotalFromRange
+            ?: resp.header("Content-Length")?.takeIf { code == 200 }?.toLongOrNull()
+            ?: stream?.contentLength)?.toString()
+        } else {
+          resp.header("Content-Length") ?: stream?.contentLength?.takeIf { code == 200 }?.toString()
+        }
+
+      val headerBuilder =
+        StringBuilder()
+          .append("HTTP/1.1 ").append(statusText).append("\r\n")
+          .append("Content-Type: ").append(contentType).append("\r\n")
+          .append("Accept-Ranges: bytes\r\n")
+          .append("Cache-Control: no-store\r\n")
+          .append("Access-Control-Allow-Origin: *\r\n")
+          .append("Access-Control-Expose-Headers: X-Relay-Error, X-Relay-Source, X-Relay-Mime\r\n")
+          .append("X-Relay-Source: ").append(stream?.sourceClient ?: "Direct").append("\r\n")
+          .append("X-Relay-Mime: ").append(contentType).append("\r\n")
+      if (!contentRange.isNullOrBlank()) {
+        headerBuilder.append("Content-Range: ").append(contentRange).append("\r\n")
+      }
+      if (!contentLength.isNullOrBlank()) {
+        headerBuilder.append("Content-Length: ").append(contentLength).append("\r\n")
+      }
+      headerBuilder.append("Connection: close\r\n\r\n")
+
+      out.write(headerBuilder.toString().toByteArray(StandardCharsets.UTF_8))
+      if (!isHead && resp.isSuccessful) {
+        val bodyStream = resp.body?.byteStream()
+        if (bodyStream != null) {
+          val bufferBytes = ByteArray(16 * 1024)
+          while (running.get()) {
+            val read = bodyStream.read(bufferBytes)
+            if (read == -1) break
+            out.write(bufferBytes, 0, read)
+          }
+        }
+      }
+      out.flush()
+    }
+  }
+
+  private fun parseHttpQuery(rawQuery: String): Map<String, String> {
+    if (rawQuery.isBlank()) return emptyMap()
+    return rawQuery.split("&").mapNotNull { pair ->
+      val idx = pair.indexOf('=')
+      if (idx <= 0) return@mapNotNull null
+      val k = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrNull() ?: return@mapNotNull null
+      val v = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrNull() ?: ""
+      k to v
+    }.toMap()
+  }
+
+  private fun handleHttpSearch(params: Map<String, String>): ByteArray {
+    val query = params["q"].orEmpty().trim()
+    val filterName = params["filter"].orEmpty().uppercase()
+    val filter =
+      MusicSearchFilter.entries.firstOrNull { it.name == filterName } ?: MusicSearchFilter.ALL
+    if (query.isBlank()) {
+      return JSONObject().put("results", JSONArray()).toString().toByteArray(StandardCharsets.UTF_8)
+    }
+    val res = runBlocking { ytMusicRepo.searchYouTubeMusic(query, filter) }
+    val json =
+      res.fold(
+        onSuccess = { items ->
+          val arr = JSONArray()
+          items.forEach { r ->
+            arr.put(
+              JSONObject().apply {
+                put("id", r.id)
+                put("type", r.type.name)
+                put("title", r.title)
+                put("subtitle", r.subtitle)
+                put("videoId", r.videoId ?: JSONObject.NULL)
+                put("playlistId", r.playlistId ?: JSONObject.NULL)
+                put("browseId", r.browseId ?: JSONObject.NULL)
+                put("durationSeconds", r.durationSeconds)
+                put("thumbnailUrl", r.thumbnailUrl)
+              }
+            )
+          }
+          JSONObject().put("results", arr)
+        },
+        onFailure = { err ->
+          JSONObject()
+            .put("results", JSONArray())
+            .put("error", err.message ?: "Search failed")
+        },
+      )
+    return json.toString().toByteArray(StandardCharsets.UTF_8)
+  }
+
+  private fun handleHttpResolve(params: Map<String, String>): ByteArray {
+    val url = params["url"].orEmpty().trim()
+    val parsed = YouTubeUrlParser.parseYouTubeLink(url)
+    if (parsed == null) {
+      return JSONObject()
+        .put("tracks", JSONArray())
+        .put("error", "Unrecognized YouTube or YouTube Music link")
+        .toString()
+        .toByteArray(StandardCharsets.UTF_8)
+    }
+    val tracks: List<ResolvedTrack> =
+      runBlocking {
+        when (parsed) {
+          is ParsedYouTubeLink.SingleVideo -> {
+            listOf(ytMusicRepo.fetchSingleTrackMetadata(parsed.videoId, isVideo = parsed.isVideo))
+          }
+          is ParsedYouTubeLink.PlaylistOrAlbum -> {
+            val fetched =
+              ytMusicRepo.fetchPlaylistOrAlbumTracks(
+                listId = parsed.listId,
+                browseId = parsed.browseId,
+                isVideo = parsed.isVideo,
+              ).getOrElse { emptyList() }
+            if (fetched.isNotEmpty()) {
+              if (parsed.initialVideoId != null && fetched.any { it.videoId == parsed.initialVideoId }) {
+                val target = fetched.first { it.videoId == parsed.initialVideoId }
+                listOf(target) + fetched.filterNot { it.videoId == parsed.initialVideoId }
+              } else {
+                fetched
+              }
+            } else if (parsed.initialVideoId != null) {
+              listOf(ytMusicRepo.fetchSingleTrackMetadata(parsed.initialVideoId, isVideo = parsed.isVideo))
+            } else {
+              emptyList()
+            }
+          }
+        }
+      }
+    val arr = JSONArray()
+    tracks.forEach { t ->
+      arr.put(
+        JSONObject().apply {
+          put("videoId", t.videoId)
+          put("title", t.title)
+          put("artist", t.artist)
+          put("durationSeconds", t.durationSeconds)
+          put("thumbnailUrl", t.thumbnailUrl)
+          put("isVideo", t.isVideo)
+        }
+      )
+    }
+    return JSONObject().put("tracks", arr).toString().toByteArray(StandardCharsets.UTF_8)
   }
 
   @Synchronized
@@ -567,11 +968,13 @@ class SyncRoomServer(
             issuedBy = "Auto-Sync (All Ready)",
             explicitTargetTime = null,
           )
-        } else if (autoScheduleConsumedForTrack && activeSchedule != null && currentTrack?.isPlaying == true) {
+        } else if (autoScheduleConsumedForTrack && activeSchedule != null &&
+          (currentTrack?.isPlaying == true || activeSchedule!!.targetPositionSeconds > 0.5)
+        ) {
           // Late-joiner / reconnected companion catches up smoothly to live playback position
           val sched = activeSchedule!!
           val now = System.currentTimeMillis()
-          val catchupLeadMs = 1800L
+          val catchupLeadMs = if (currentTrack?.isPlaying == true) 1500L else 350L
           val targetExec = maxOf(sched.targetExecutionTime, now + catchupLeadMs)
           val elapsedSinceSchedSec = ((targetExec - sched.targetExecutionTime) / 1000.0).coerceAtLeast(0.0)
           val catchupPos =
@@ -589,6 +992,11 @@ class SyncRoomServer(
             }
           sendSafe(conn, catchupPayload.toString())
         }
+      }
+      "DEVICE_ERROR" -> {
+        val current = members[conn] ?: return
+        members[conn] = current.copy(readiness = DeviceReadiness.ERROR)
+        broadcastRoomStateLocked()
       }
       "TRACK_METADATA" -> {
         val track = currentTrack ?: return
@@ -676,6 +1084,69 @@ class SyncRoomServer(
           explicitTargetTime = explicitTarget,
         )
       }
+      "REQUEST_CATCHUP" -> {
+        val track = currentTrack ?: return
+        val sched = activeSchedule ?: return
+        val now = System.currentTimeMillis()
+        val catchupLeadMs = if (track.isPlaying) 1400L else 400L
+        val targetExec = maxOf(sched.targetExecutionTime, now + catchupLeadMs)
+        val elapsedSinceSchedSec =
+          ((targetExec - sched.targetExecutionTime) / 1000.0).coerceAtLeast(0.0)
+        val catchupPos =
+          if (sched.action == ScheduledActionType.PLAY) {
+            sched.targetPositionSeconds + elapsedSinceSchedSec
+          } else {
+            sched.targetPositionSeconds
+          }
+        val catchupPayload =
+          JSONObject().apply {
+            put("type", "SCHEDULE_ACTION")
+            put("commandId", UUID.randomUUID().toString())
+            put("action", sched.action.name)
+            put("targetExecutionTime", targetExec)
+            put("targetPositionSeconds", catchupPos)
+            put("videoId", track.videoId)
+            put("issuedBy", "Catch-up Sync")
+          }
+        sendSafe(conn, catchupPayload.toString())
+      }
+      "HOST_PLAYBACK_SYNC" -> {
+        val sender = members[conn] ?: return
+        if (sender.role != DeviceRole.HOST) return
+        val videoId = json.optString("videoId")
+        val posSec = json.optDouble("positionSeconds", -1.0)
+        val measuredAtServerMs = json.optLong("measuredAtServerMs", System.currentTimeMillis())
+        val playerState = json.optInt("playerState", -1)
+        val track = currentTrack ?: return
+        if (track.videoId != videoId || posSec < 0.0) return
+        if (track.isPlaying && playerState == 1) {
+          currentTrack = track.copy(lastKnownPositionSeconds = posSec)
+          activeSchedule =
+            activeSchedule?.let { sched ->
+              if (sched.videoId == videoId && sched.action == ScheduledActionType.PLAY) {
+                sched.copy(
+                  targetExecutionTime = measuredAtServerMs,
+                  targetPositionSeconds = posSec,
+                )
+              } else {
+                sched
+              }
+            }
+        }
+        val relay =
+          JSONObject().apply {
+            put("type", "HOST_PLAYBACK_SYNC")
+            put("videoId", videoId)
+            put("positionSeconds", posSec)
+            put("measuredAtServerMs", measuredAtServerMs)
+            put("playerState", playerState)
+          }.toString()
+        members.entries.forEach { (ws, member) ->
+          if (ws != conn && member.role != DeviceRole.HOST) {
+            sendSafe(ws, relay)
+          }
+        }
+      }
     }
   }
 
@@ -734,6 +1205,9 @@ class SyncRoomServer(
       }
     broadcastAll(broadcastLoad.toString())
     broadcastRoomStateLocked()
+    serverScope.launch {
+      ytMusicRepo.warmDirectStream(videoId = videoId, preferVideo = isVideo)
+    }
   }
 
   private fun issueScheduleLocked(

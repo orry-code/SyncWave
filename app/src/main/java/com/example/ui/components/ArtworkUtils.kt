@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Box
@@ -9,7 +10,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,18 +24,25 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.ImageLoader
 import coil.request.ImageRequest
+import coil.request.SuccessResult
 import coil.size.Size
 import coil.transform.Transformation
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Strips solid near-black horizontal letterbox and vertical pillarbox bars (e.g. baked into
@@ -131,6 +141,157 @@ fun buildTrimmedArtworkRequest(context: Context, url: String?): ImageRequest? {
     .transformations(LetterboxTrimTransformation)
     .crossfade(true)
     .build()
+}
+
+@Composable
+fun rememberArtworkAspectRatio(
+  imageUrl: String?,
+  isVideo: Boolean,
+): Float {
+  val context = LocalContext.current
+  val defaultRatio = if (isVideo) 16f / 9f else 1f
+  var ratio by remember(imageUrl, isVideo) { mutableFloatStateOf(defaultRatio) }
+
+  LaunchedEffect(imageUrl, isVideo) {
+    if (imageUrl.isNullOrBlank()) {
+      ratio = 16f / 9f
+      return@LaunchedEffect
+    }
+    if (isVideo) {
+      val measured =
+        withContext(Dispatchers.IO) {
+          runCatching {
+            val loader = ImageLoader(context)
+            val req =
+              ImageRequest.Builder(context)
+                .data(imageUrl)
+                .size(160, 160)
+                .allowHardware(false)
+                .build()
+            val res = loader.execute(req) as? SuccessResult ?: return@runCatching null
+            val raw = (res.drawable as? BitmapDrawable)?.bitmap ?: return@runCatching null
+            val trimmed = trimLetterboxBars(raw)
+            if (trimmed.width > 0 && trimmed.height > 0) {
+              (trimmed.width.toFloat() / trimmed.height.toFloat()).coerceIn(0.75f, 2.0f)
+            } else null
+          }.getOrNull()
+        }
+      ratio = measured?.takeIf { it >= 1.25f || it <= 0.85f } ?: (16f / 9f)
+    } else {
+      val measured =
+        withContext(Dispatchers.IO) {
+          runCatching {
+            val loader = ImageLoader(context)
+            val req =
+              ImageRequest.Builder(context)
+                .data(imageUrl)
+                .size(160, 160)
+                .allowHardware(false)
+                .build()
+            val res = loader.execute(req) as? SuccessResult ?: return@runCatching null
+            val raw = (res.drawable as? BitmapDrawable)?.bitmap ?: return@runCatching null
+            val trimmed = trimLetterboxBars(raw)
+            if (trimmed.width > 0 && trimmed.height > 0) {
+              (trimmed.width.toFloat() / trimmed.height.toFloat()).coerceIn(0.78f, 1.85f)
+            } else null
+          }.getOrNull()
+        }
+      ratio = measured ?: 1f
+    }
+  }
+  return ratio
+}
+
+@Composable
+fun rememberPrewarmedBlurredArtwork(imageUrl: String?): ImageBitmap? {
+  val context = LocalContext.current
+  var blurredBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+
+  LaunchedEffect(imageUrl) {
+    if (imageUrl.isNullOrBlank()) {
+      blurredBitmap = null
+      return@LaunchedEffect
+    }
+    blurredBitmap =
+      withContext(Dispatchers.IO) {
+        runCatching {
+          val loader = ImageLoader(context)
+          val req =
+            ImageRequest.Builder(context)
+              .data(imageUrl)
+              .size(128, 128)
+              .allowHardware(false)
+              .build()
+          val res = loader.execute(req) as? SuccessResult ?: return@runCatching null
+          val raw = (res.drawable as? BitmapDrawable)?.bitmap ?: return@runCatching null
+          if (raw.isRecycled || raw.width <= 0 || raw.height <= 0) return@runCatching null
+          val trimmed = trimLetterboxBars(raw)
+          val scaled = Bitmap.createScaledBitmap(trimmed, 64, 64, true)
+          boxBlurBitmapShared(scaled, radius = 6, passes = 2).asImageBitmap()
+        }.getOrNull()
+      }
+  }
+  return blurredBitmap
+}
+
+private fun boxBlurBitmapShared(source: Bitmap, radius: Int, passes: Int): Bitmap {
+  val w = source.width
+  val h = source.height
+  val src = IntArray(w * h)
+  val dst = IntArray(w * h)
+  source.getPixels(src, 0, w, 0, 0, w, h)
+  val div = radius * 2 + 1
+
+  repeat(passes) {
+    for (y in 0 until h) {
+      var rSum = 0
+      var gSum = 0
+      var bSum = 0
+      val rowOffset = y * w
+      for (dx in -radius..radius) {
+        val px = src[rowOffset + dx.coerceIn(0, w - 1)]
+        rSum += (px shr 16) and 0xFF
+        gSum += (px shr 8) and 0xFF
+        bSum += px and 0xFF
+      }
+      for (x in 0 until w) {
+        dst[rowOffset + x] =
+          (0xFF shl 24) or
+            ((rSum / div) shl 16) or
+            ((gSum / div) shl 8) or
+            (bSum / div)
+        val prevPx = src[rowOffset + (x - radius).coerceIn(0, w - 1)]
+        val nextPx = src[rowOffset + (x + radius + 1).coerceIn(0, w - 1)]
+        rSum += ((nextPx shr 16) and 0xFF) - ((prevPx shr 16) and 0xFF)
+        gSum += ((nextPx shr 8) and 0xFF) - ((prevPx shr 8) and 0xFF)
+        bSum += (nextPx and 0xFF) - (prevPx and 0xFF)
+      }
+    }
+    for (x in 0 until w) {
+      var rSum = 0
+      var gSum = 0
+      var bSum = 0
+      for (dy in -radius..radius) {
+        val px = dst[dy.coerceIn(0, h - 1) * w + x]
+        rSum += (px shr 16) and 0xFF
+        gSum += (px shr 8) and 0xFF
+        bSum += px and 0xFF
+      }
+      for (y in 0 until h) {
+        src[y * w + x] =
+          (0xFF shl 24) or
+            ((rSum / div) shl 16) or
+            ((gSum / div) shl 8) or
+            (bSum / div)
+        val prevPx = dst[(y - radius).coerceIn(0, h - 1) * w + x]
+        val nextPx = dst[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+        rSum += ((nextPx shr 16) and 0xFF) - ((prevPx shr 16) and 0xFF)
+        gSum += ((nextPx shr 8) and 0xFF) - ((prevPx shr 8) and 0xFF)
+        bSum += (nextPx and 0xFF) - (prevPx and 0xFF)
+      }
+    }
+  }
+  return Bitmap.createBitmap(src, w, h, Bitmap.Config.ARGB_8888)
 }
 
 @OptIn(ExperimentalFoundationApi::class)

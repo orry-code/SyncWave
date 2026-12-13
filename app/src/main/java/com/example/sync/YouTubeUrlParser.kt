@@ -191,7 +191,7 @@ object YouTubeUrlParser {
           val host = hostFromQuery ?: uriHost
           val code = params["code"]?.uppercase()
           val wsPort = params["wsPort"]?.toIntOrNull()
-          val httpPort = params["httpPort"]?.toIntOrNull()
+          val httpPort = params["httpPort"]?.toIntOrNull() ?: uri.port.takeIf { it > 0 }
           ParsedInviteTarget(host, wsPort, code, httpPort)
         }
         .getOrDefault(ParsedInviteTarget(null, null, null, null))

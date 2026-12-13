@@ -417,6 +417,23 @@ class SyncWebSocketClient {
     )
   }
 
+  fun sendHostPlaybackSync(
+    videoId: String,
+    positionSeconds: Double,
+    measuredAtServerMs: Long,
+    playerState: Int,
+  ) {
+    sendJson(
+      JSONObject().apply {
+        put("type", "HOST_PLAYBACK_SYNC")
+        put("videoId", videoId)
+        put("positionSeconds", positionSeconds)
+        put("measuredAtServerMs", measuredAtServerMs)
+        put("playerState", playerState)
+      }
+    )
+  }
+
   private fun startNtpLoop() {
     ntpLoopJob?.cancel()
     ntpLoopJob =

@@ -22,7 +22,9 @@ import com.example.network.ResolvedTrack
 import com.example.network.SyncRoomServer
 import com.example.network.SyncWebSocketClient
 import com.example.network.UpdateCheckResult
+import com.example.network.YouTubeJsSolver
 import com.example.network.YouTubeMusicRepository
+import com.example.network.YouTubeWebStreamExtractor
 import com.example.player.PlayerProgress
 import com.example.player.YouTubeSyncBridge
 import com.example.sync.AppUpdateNotifier
@@ -91,7 +93,9 @@ data class SyncWaveUiState(
   val isSearchingMusic: Boolean = false,
   val addingResultId: String? = null,
   val screenSaverVisibilitySeconds: Int = 5,
-  val currentAppVersion: String = BuildConfig.VERSION_NAME,
+  val isScreenSaverActive: Boolean = false,
+  val screenSaverFeedbackLabel: String? = null,
+  val currentAppVersion: String = AppUpdateChecker.normalizeVersionLabel(BuildConfig.VERSION_NAME),
   val isCheckingForUpdates: Boolean = false,
   val availableUpdate: AppUpdateInfo? = null,
   val updateStatusText: String? = null,
@@ -104,7 +108,14 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
 
   private val nsdDiscovery = NsdRoomDiscovery(application)
   private val wsClient = SyncWebSocketClient()
-  private val ytMusicRepo = YouTubeMusicRepository()
+  private val jsSolver = YouTubeJsSolver(application)
+  private val webStreamExtractor = YouTubeWebStreamExtractor(application)
+  private val ytMusicRepo =
+    YouTubeMusicRepository(
+      cipherSolver = jsSolver,
+      webStreamExtractor = webStreamExtractor,
+      cacheDir = application.cacheDir,
+    )
   private val appUpdateChecker = AppUpdateChecker()
   private var localServer: SyncWebSocketServerHolder? = null
 
@@ -122,7 +133,9 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
   private var hostSnapshotJob: Job? = null
   private var autoplayFetchJob: Job? = null
   private var updateCheckJob: Job? = null
+  private var screenSaverFeedbackJob: Job? = null
   private var lastUpdateCheckElapsedMs: Long = 0L
+  private var lastHostSyncSentElapsedMs: Long = 0L
   private var pendingPrimeVideoId: String? = null
   private var lastHandledLoadVideoId: String? = null
   private var lastHandledEndedVideoId: String? = null
@@ -182,6 +195,28 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       youTubeBridge.progress.collect { progress ->
         _uiState.update { it.copy(playerProgress = progress) }
+        val state = _uiState.value
+        val activeTrack = state.roomSnapshot?.currentTrack
+        if (state.role == DeviceRole.HOST &&
+            state.inRoom &&
+            !state.isPrimingLocal &&
+            activeTrack != null &&
+            activeTrack.isPlaying &&
+            progress.playerState == 1 &&
+            progress.loadedFraction > 0.01
+        ) {
+          val elapsedNow = android.os.SystemClock.elapsedRealtime()
+          if (elapsedNow - lastHostSyncSentElapsedMs >= 1200L) {
+            lastHostSyncSentElapsedMs = elapsedNow
+            val measuredAtServerMs = progress.timestampMs + wsClient.clockOffsetMs.value
+            wsClient.sendHostPlaybackSync(
+              videoId = activeTrack.videoId,
+              positionSeconds = progress.currentTimeSeconds,
+              measuredAtServerMs = measuredAtServerMs,
+              playerState = progress.playerState,
+            )
+          }
+        }
       }
     }
 
@@ -221,6 +256,20 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       youTubeBridge.playerErrors.collect { err ->
         _uiState.update { it.copy(isPrimingLocal = false, errorMessage = err) }
+      }
+    }
+
+    viewModelScope.launch(Dispatchers.IO) {
+      youTubeBridge.interceptedStreams.collect { intercepted ->
+        ytMusicRepo.registerInterceptedStream(
+          videoId = intercepted.videoId,
+          url = intercepted.url,
+          mimeType = intercepted.mimeType,
+          userAgent = intercepted.userAgent,
+          origin = intercepted.origin,
+          referer = intercepted.referer,
+          cookie = intercepted.cookie,
+        )
       }
     }
 
@@ -284,10 +333,15 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     val httpPort = ports.second
     val hostIp = ports.third
     val inviteUrl = "http://$hostIp:$httpPort/?code=$roomCode&wsPort=$wsPort"
-    val qrDeepLink = "syncwave://join?host=$hostIp&wsPort=$wsPort&httpPort=$httpPort&code=$roomCode"
-    val qr = withContext(Dispatchers.Default) { QrCodeGenerator.generateQrBitmap(qrDeepLink) }
+    val qr = withContext(Dispatchers.Default) { QrCodeGenerator.generateQrBitmap(inviteUrl) }
 
-    val server = SyncRoomServer(roomCode = roomCode, wsPort = wsPort, httpPort = httpPort)
+    val server =
+      SyncRoomServer(
+        roomCode = roomCode,
+        wsPort = wsPort,
+        httpPort = httpPort,
+        ytMusicRepo = ytMusicRepo,
+      )
     val started =
       runCatching {
         withContext(Dispatchers.IO) { server.startAndAwaitReady() }
@@ -516,8 +570,7 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       leaveRoomInternal()
       val inviteUrl = "http://$hostIp:$httpPort/?code=$roomCode&wsPort=$wsPort"
-      val qrDeepLink = "syncwave://join?host=$hostIp&wsPort=$wsPort&httpPort=$httpPort&code=$roomCode"
-      val qr = withContext(Dispatchers.Default) { QrCodeGenerator.generateQrBitmap(qrDeepLink) }
+      val qr = withContext(Dispatchers.Default) { QrCodeGenerator.generateQrBitmap(inviteUrl) }
       _uiState.update {
         it.copy(
           inRoom = true,
@@ -570,6 +623,7 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     withContext(Dispatchers.IO) {
       localServer?.server?.stop()
       localServer = null
+      ytMusicRepo.clearStreamBuffers()
     }
     _uiState.update {
       it.copy(
@@ -580,6 +634,8 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
         roomSnapshot = null,
         isWakeLockActive = false,
         isAudioUnlocked = false,
+        isScreenSaverActive = false,
+        screenSaverFeedbackLabel = null,
         activeCountdown = null,
         isPrimingLocal = false,
         statusBanner = null,
@@ -1075,6 +1131,7 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
 
   private fun handleIncomingLoadTrack(videoId: String) {
     lastHandledEndedVideoId = null
+    lastHostSyncSentElapsedMs = 0L
     schedulerJob?.cancel()
     driftCorrectionJob?.cancel()
     _uiState.update { it.copy(activeCountdown = null) }
@@ -1158,6 +1215,35 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     _uiState.update { it.copy(screenSaverVisibilitySeconds = seconds.coerceIn(2, 30)) }
   }
 
+  fun setScreenSaverActive(active: Boolean) {
+    if (!active) screenSaverFeedbackJob?.cancel()
+    _uiState.update {
+      it.copy(
+        isScreenSaverActive = active,
+        screenSaverFeedbackLabel = if (active) it.screenSaverFeedbackLabel else null,
+      )
+    }
+  }
+
+  fun triggerScreenSaverVolumeAction(isNext: Boolean) {
+    val label =
+      if (isNext) {
+        playNextInQueue()
+        "Next Track"
+      } else {
+        val restarting = _uiState.value.playerProgress.currentTimeSeconds > 4.0
+        requestPreviousTrack()
+        if (restarting) "Restart Track" else "Previous Track"
+      }
+    screenSaverFeedbackJob?.cancel()
+    _uiState.update { it.copy(screenSaverFeedbackLabel = label) }
+    screenSaverFeedbackJob =
+      viewModelScope.launch {
+        delay(1600L)
+        _uiState.update { it.copy(screenSaverFeedbackLabel = null) }
+      }
+  }
+
   fun triggerNtpResync() {
     wsClient.triggerManualNtpSync()
     _uiState.update { it.copy(statusBanner = "Running 5-ping NTP clock sync...") }
@@ -1202,6 +1288,7 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
               }
             }
             if (cmd.action == ScheduledActionType.PLAY) {
+              lastHostSyncSentElapsedMs = 0L
               youTubeBridge.executePlay(cmd.targetPositionSeconds)
               startDriftCorrectionLoop(cmd, effectiveTarget)
             } else {
@@ -1263,5 +1350,7 @@ class SyncRoomViewModel(application: Application) : AndroidViewModel(application
     nsdDiscovery.unregisterRoom()
     wsClient.disconnect()
     localServer?.server?.stop()
+    jsSolver.destroy()
+    webStreamExtractor.destroy()
   }
 }

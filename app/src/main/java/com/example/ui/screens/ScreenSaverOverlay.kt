@@ -292,13 +292,44 @@ fun ScreenSaverOverlay(
               )
 
               Text(
-                text = "Tap blank space to hide · Double-tap to exit",
+                text = "Tap blank space to hide · Double-tap to exit\nHold Vol+ for next · Hold Vol− for previous",
                 style = MaterialTheme.typography.labelSmall,
-                color = Color.White.copy(alpha = 0.36f),
+                color = Color.White.copy(alpha = 0.40f),
                 textAlign = TextAlign.Center,
               )
             }
           }
+        }
+      }
+    }
+
+    AnimatedVisibility(
+      visible = uiState.screenSaverFeedbackLabel != null,
+      enter = fadeIn(tween(180)),
+      exit = fadeOut(tween(320)),
+      modifier =
+        Modifier.align(Alignment.TopCenter)
+          .windowInsetsPadding(WindowInsets.safeDrawing)
+          .padding(top = 28.dp),
+    ) {
+      uiState.screenSaverFeedbackLabel?.let { label ->
+        Surface(
+          color = Color(0xFF141B24).copy(alpha = 0.92f),
+          shape = CircleShape,
+          modifier =
+            Modifier.border(
+              width = 1.dp,
+              color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+              shape = CircleShape,
+            ).testTag("screensaver_volume_feedback_pill"),
+        ) {
+          Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+          )
         }
       }
     }
