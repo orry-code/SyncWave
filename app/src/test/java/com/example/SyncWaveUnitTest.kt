@@ -742,4 +742,241 @@ class SyncWaveUnitTest {
     assertEquals(7, enhancedMeta.sigConstArg)
     assertEquals("myN", enhancedMeta.nFnVarName)
   }
+
+  @Test
+  fun hostStreamBuffer_recoversFromHttp463WithBoundedChunkFallback() {
+    val tmpDir = java.nio.file.Files.createTempDirectory("sw_463_test").toFile()
+    try {
+      val payload = ByteArray(100) { i -> ((i * 7) and 0xFF).toByte() }
+      val stream =
+        com.example.network.DirectMediaStream(
+          videoId = "vid463",
+          url = "https://rr1.googlevideo.com/videoplayback?itag=140",
+          mimeType = "audio/mp4",
+          contentLength = payload.size.toLong(),
+          userAgent = "SyncWaveTest/1.0",
+          isMuxed = false,
+        )
+
+      // Case 1: unbounded bytes=0- returns HTTP 463, bounded Range header succeeds
+      val bufferHeaderFallback =
+        com.example.network.HostStreamBuffer(
+          cacheDir = tmpDir,
+          opener = { s, rangeHdr, _, _ ->
+            if (rangeHdr == "bytes=0-") {
+              okhttp3.Response.Builder()
+                .request(okhttp3.Request.Builder().url(s.url).build())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(463)
+                .message("Rejected unbounded range")
+                .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                .build()
+            } else {
+              okhttp3.Response.Builder()
+                .request(okhttp3.Request.Builder().url(s.url).build())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(206)
+                .message("Partial Content")
+                .header("Content-Type", "audio/mp4")
+                .header("Content-Range", "bytes 0-${payload.size - 1}/${payload.size}")
+                .header("Content-Length", payload.size.toString())
+                .body(okhttp3.ResponseBody.create(null, payload))
+                .build()
+            }
+          },
+        )
+      val s1 = bufferHeaderFallback.startOrGetSession("vid463:hdr", stream)
+      assertTrue(bufferHeaderFallback.awaitInitialReady(s1, timeoutMs = 4_000L))
+      assertEquals(payload.size.toLong(), s1.downloadedBytes)
+      assertNull(s1.failedReason)
+      bufferHeaderFallback.clearAll()
+
+      // Case 2: Both bytes=0- AND Range header return HTTP 463, ?range= query parameter succeeds
+      val bufferParamFallback =
+        com.example.network.HostStreamBuffer(
+          cacheDir = tmpDir,
+          opener = { s, rangeHdr, _, _ ->
+            val hasRangeQuery = s.url.contains("range=")
+            if (rangeHdr != null || !hasRangeQuery) {
+              okhttp3.Response.Builder()
+                .request(okhttp3.Request.Builder().url(s.url).build())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(463)
+                .message("Rejected Range header")
+                .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                .build()
+            } else {
+              okhttp3.Response.Builder()
+                .request(okhttp3.Request.Builder().url(s.url).build())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "audio/mp4")
+                .header("Content-Length", payload.size.toString())
+                .body(okhttp3.ResponseBody.create(null, payload))
+                .build()
+            }
+          },
+        )
+      val s2 = bufferParamFallback.startOrGetSession("vid463:qry", stream)
+      assertTrue(bufferParamFallback.awaitInitialReady(s2, timeoutMs = 4_000L))
+      assertEquals(payload.size.toLong(), s2.downloadedBytes)
+      assertNull(s2.failedReason)
+      bufferParamFallback.clearAll()
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun hostStreamBuffer_downloadsAllChunksBeyond256KbWithRangeQueryAndRetries() {
+    val tmpDir = java.nio.file.Files.createTempDirectory("sw_multichunk_test").toFile()
+    try {
+      // 600 KB payload (> 2 * 262,144 chunkSize) with contentLength = null initially
+      val totalSize = 600_000
+      val payload = ByteArray(totalSize) { i -> ((i * 13 + 5) and 0xFF).toByte() }
+      val stream =
+        com.example.network.DirectMediaStream(
+          videoId = "vidMulti",
+          url = "https://rr1.googlevideo.com/videoplayback?itag=140&clen=$totalSize",
+          mimeType = "audio/mp4",
+          contentLength = null,
+          userAgent = "SyncWaveTest/1.0",
+          isMuxed = false,
+        )
+
+      val chunk2FailureOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+      val buffer =
+        com.example.network.HostStreamBuffer(
+          cacheDir = tmpDir,
+          opener = { s, rangeHdr, _, _ ->
+            val rangeMatch = Regex("[?&]range=(\\d+)-(\\d+)").find(s.url)
+            if (rangeHdr != null || rangeMatch == null) {
+              okhttp3.Response.Builder()
+                .request(okhttp3.Request.Builder().url(s.url).build())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(463)
+                .message("Rejected Range header")
+                .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                .build()
+            } else {
+              val start = rangeMatch.groupValues[1].toInt()
+              val end = minOf(rangeMatch.groupValues[2].toInt(), totalSize - 1)
+              // Simulate a transient 503 failure on chunk 2 first attempt
+              if (start >= 262_144 && chunk2FailureOnce.compareAndSet(false, true)) {
+                okhttp3.Response.Builder()
+                  .request(okhttp3.Request.Builder().url(s.url).build())
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(503)
+                  .message("Transient error")
+                  .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                  .build()
+              } else {
+                val slice = payload.copyOfRange(start, end + 1)
+                okhttp3.Response.Builder()
+                  .request(okhttp3.Request.Builder().url(s.url).build())
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .header("Content-Type", "audio/mp4")
+                  .header("Content-Length", slice.size.toString())
+                  .body(okhttp3.ResponseBody.create(null, slice))
+                  .build()
+              }
+            }
+          },
+        )
+
+      val session = buffer.startOrGetSession("vidMulti:qry", stream)
+      assertTrue(buffer.awaitInitialReady(session, timeoutMs = 4_000L))
+      assertEquals(totalSize.toLong(), session.totalBytes)
+
+      val midRange = buffer.parseRangeHeader("bytes=300000-499999")
+      val out = java.io.ByteArrayOutputStream()
+      assertTrue(buffer.tryServeFromBuffer(session, midRange, isHead = false, isServerRunning = { true }, out = out))
+
+      val deadline = System.currentTimeMillis() + 5_000L
+      while (!session.isComplete && System.currentTimeMillis() < deadline) {
+        Thread.sleep(25)
+      }
+      assertTrue(session.isComplete)
+      assertNull(session.failedReason)
+      assertEquals(totalSize.toLong(), session.downloadedBytes)
+
+      val raw = out.toByteArray()
+      val httpText = out.toString("ISO_8859_1")
+      assertTrue(httpText.contains("HTTP/1.1 206 Partial Content"))
+      assertTrue(httpText.contains("Content-Range: bytes 300000-499999/$totalSize"))
+      val headerEnd = httpText.indexOf("\r\n\r\n") + 4
+      val bodySlice = raw.copyOfRange(headerEnd, raw.size)
+      assertEquals(200_000, bodySlice.size)
+      assertEquals(payload[300_000], bodySlice[0])
+      assertEquals(payload[499_999], bodySlice[199_999])
+      buffer.clearAll()
+
+      // Also verify ?range= without clen in URL does not truncate after chunk 1 (262,144 bytes)
+      val noClenStream =
+        stream.copy(
+          videoId = "vidMultiNoClen",
+          url = "https://rr1.googlevideo.com/videoplayback?itag=140",
+          contentLength = null,
+        )
+      val bufferNoClen =
+        com.example.network.HostStreamBuffer(
+          cacheDir = tmpDir,
+          opener = { s, rangeHdr, _, _ ->
+            val rangeMatch = Regex("[?&]range=(\\d+)-(\\d+)").find(s.url)
+            if (rangeHdr != null || rangeMatch == null) {
+              okhttp3.Response.Builder()
+                .request(okhttp3.Request.Builder().url(s.url).build())
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(463)
+                .message("Rejected")
+                .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                .build()
+            } else {
+              val start = rangeMatch.groupValues[1].toInt()
+              if (start >= totalSize) {
+                okhttp3.Response.Builder()
+                  .request(okhttp3.Request.Builder().url(s.url).build())
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(416)
+                  .message("EOF")
+                  .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                  .build()
+              } else {
+                val end = minOf(rangeMatch.groupValues[2].toInt(), totalSize - 1)
+                val slice = payload.copyOfRange(start, end + 1)
+                okhttp3.Response.Builder()
+                  .request(okhttp3.Request.Builder().url(s.url).build())
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .header("Content-Type", "audio/mp4")
+                  .header("Content-Length", slice.size.toString())
+                  .body(okhttp3.ResponseBody.create(null, slice))
+                  .build()
+              }
+            }
+          },
+        )
+      val sNoClen = bufferNoClen.startOrGetSession("vidMultiNoClen:qry", noClenStream)
+      assertTrue(bufferNoClen.awaitInitialReady(sNoClen, timeoutMs = 4_000L))
+      val noClenDeadline = System.currentTimeMillis() + 5_000L
+      while (!sNoClen.isComplete && System.currentTimeMillis() < noClenDeadline) {
+        Thread.sleep(25)
+      }
+      assertTrue(sNoClen.isComplete)
+      assertNull(sNoClen.failedReason)
+      assertEquals(totalSize.toLong(), sNoClen.downloadedBytes)
+      bufferNoClen.clearAll()
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+
+    val html = com.example.network.WebClientHtml.buildHtml(roomCode = "7K4M", wsPort = 8766, httpPort = 8765)
+    assertTrue(html.contains("recoverMidPlayback"))
+    assertTrue(html.contains("nativeEl.onended"))
+    assertTrue(html.contains("nativeEl.onstalled"))
+  }
 }

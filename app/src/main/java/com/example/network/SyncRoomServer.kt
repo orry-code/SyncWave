@@ -416,8 +416,10 @@ class SyncRoomServer(
       val bufKey = ytMusicRepo.streamCacheKey(videoId, preferVideo, preferWebm, forceMuxed)
       var session = buffer.startOrGetSession(bufKey, stream)
       var ready = buffer.awaitInitialReady(session)
-      if (!ready && session.failedReason != null) {
-        ytMusicRepo.invalidateDirectStream(videoId)
+      var retryAttempt = 0
+      while (!ready && session.failedReason != null && retryAttempt < 3) {
+        retryAttempt++
+        ytMusicRepo.reportStreamFailed(videoId, stream, session.failedReason)
         stream = runBlocking {
           ytMusicRepo.fetchDirectPlayableStream(
             videoId = videoId,
@@ -427,13 +429,15 @@ class SyncRoomServer(
             requireMuxed = forceMuxed,
           )
         }
-        if (stream != null) {
-          session = buffer.startOrGetSession(bufKey, stream)
-          ready = buffer.awaitInitialReady(session)
-        }
+        if (stream == null) break
+        session = buffer.startOrGetSession(bufKey, stream)
+        ready = buffer.awaitInitialReady(session)
       }
       if (ready && buffer.tryServeFromBuffer(session, parsedRange, isHead, { running.get() }, out)) {
         return
+      }
+      if (!ready && session.failedReason != null && stream != null) {
+        ytMusicRepo.reportStreamFailed(videoId, stream, session.failedReason)
       }
     }
 
@@ -450,19 +454,83 @@ class SyncRoomServer(
       return
     }
 
-    var upstream = runCatching {
-      ytMusicRepo.openDirectStreamResponse(
-        stream = stream,
-        rangeHeader = upstreamRange,
-        isHead = false,
-        useProbeClient = isHead,
-      )
-    }.getOrNull()
+    data class PassthroughResult(
+      val response: okhttp3.Response,
+      val rangeStart: Long?,
+      val rangeEnd: Long?,
+      val usedRangeQueryParam: Boolean,
+    )
 
-    if (upstream == null || (!upstream.isSuccessful && upstream.code != 416)) {
-      upstream?.close()
-      ytMusicRepo.invalidateDirectStream(videoId)
-      stream = runBlocking {
+    fun openPassthroughWithFallback(target: DirectMediaStream): PassthroughResult? {
+      val parsed = buffer?.parseRangeHeader(upstreamRange)
+      val firstResp = runCatching {
+        ytMusicRepo.openDirectStreamResponse(
+          stream = target,
+          rangeHeader = upstreamRange,
+          isHead = false,
+          useProbeClient = isHead,
+        )
+      }.getOrNull()
+      if (firstResp != null && (firstResp.isSuccessful || firstResp.code == 416)) {
+        return PassthroughResult(firstResp, parsed?.start, parsed?.endInclusive, usedRangeQueryParam = false)
+      }
+      val firstCode = firstResp?.code
+      if (firstCode == 403 || firstCode == 463) {
+        firstResp.close()
+        val reqStart = parsed?.start ?: 0L
+        val totalLen = target.contentLength
+        val boundedEnd =
+          parsed?.endInclusive
+            ?: totalLen?.let { minOf(reqStart + 524_287L, it - 1L).coerceAtLeast(reqStart) }
+            ?: (reqStart + 524_287L)
+        val boundedHdr = "bytes=$reqStart-$boundedEnd"
+        if (upstreamRange == null || parsed?.endInclusive == null) {
+          val hdrResp = runCatching {
+            ytMusicRepo.openDirectStreamResponse(
+              stream = target,
+              rangeHeader = boundedHdr,
+              isHead = false,
+              useProbeClient = isHead,
+            )
+          }.getOrNull()
+          if (hdrResp != null && (hdrResp.isSuccessful || hdrResp.code == 416)) {
+            return PassthroughResult(hdrResp, reqStart, boundedEnd, usedRangeQueryParam = false)
+          }
+          hdrResp?.close()
+        }
+        val qSep = if (target.url.contains('?')) "&" else "?"
+        val paramUrl =
+          if (target.url.contains("range=")) {
+            target.url.replace(Regex("([?&])range=[^&]*"), "$1range=$reqStart-$boundedEnd")
+          } else {
+            "${target.url}${qSep}range=$reqStart-$boundedEnd"
+          }
+        val qResp = runCatching {
+          ytMusicRepo.openDirectStreamResponse(
+            stream = target.copy(url = paramUrl),
+            rangeHeader = null,
+            isHead = false,
+            useProbeClient = isHead,
+          )
+        }.getOrNull()
+        if (qResp != null) {
+          return PassthroughResult(qResp, reqStart, boundedEnd, usedRangeQueryParam = true)
+        }
+      }
+      return firstResp?.let { PassthroughResult(it, parsed?.start, parsed?.endInclusive, usedRangeQueryParam = false) }
+    }
+
+    var activeStream = stream!!
+    var passthrough = openPassthroughWithFallback(activeStream)
+
+    var directAttempt = 0
+    while ((passthrough == null || (!passthrough.response.isSuccessful && passthrough.response.code != 416)) && directAttempt < 2) {
+      directAttempt++
+      val errCode = passthrough?.response?.code
+      passthrough?.response?.close()
+      val errMsg = if (errCode != null) "Upstream media HTTP $errCode" else null
+      ytMusicRepo.reportStreamFailed(videoId, activeStream, errMsg)
+      val refreshed = runBlocking {
         ytMusicRepo.fetchDirectPlayableStream(
           videoId = videoId,
           preferVideo = preferVideo,
@@ -471,21 +539,18 @@ class SyncRoomServer(
           requireMuxed = forceMuxed,
         )
       }
-      if (stream != null) {
-        upstream = runCatching {
-          ytMusicRepo.openDirectStreamResponse(
-            stream = stream,
-            rangeHeader = upstreamRange,
-            isHead = false,
-            useProbeClient = isHead,
-          )
-        }.getOrNull()
+      if (refreshed == null) {
+        passthrough = null
+        break
       }
+      activeStream = refreshed
+      passthrough = openPassthroughWithFallback(activeStream)
     }
 
-    if (upstream == null || (!upstream.isSuccessful && upstream.code != 416)) {
-      val code = upstream?.code
-      upstream?.close()
+    val resolvedPassthrough = passthrough
+    if (resolvedPassthrough == null || (!resolvedPassthrough.response.isSuccessful && resolvedPassthrough.response.code != 416)) {
+      val code = resolvedPassthrough?.response?.code
+      resolvedPassthrough?.response?.close()
       val reason =
         ytMusicRepo.getLastStreamError(videoId)
           ?: if (code != null) "Upstream media HTTP $code" else "Upstream media fetch failed"
@@ -500,14 +565,31 @@ class SyncRoomServer(
       return
     }
 
-    upstream.use { resp ->
+    resolvedPassthrough.response.use { resp ->
       val code = resp.code
       val upstreamContentRange = resp.header("Content-Range")
       val parsedTotalFromRange =
         upstreamContentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+      val respCl = resp.header("Content-Length")?.toLongOrNull()
+      val syntheticTotal = activeStream.contentLength
+      val syntheticStart = resolvedPassthrough.rangeStart
+      val needSyntheticPartial =
+        resolvedPassthrough.usedRangeQueryParam &&
+          rangeHeader != null &&
+          code == 200 &&
+          upstreamContentRange.isNullOrBlank() &&
+          syntheticStart != null
+      val syntheticEnd =
+        if (needSyntheticPartial && respCl != null && respCl > 0L) {
+          syntheticStart!! + respCl - 1L
+        } else {
+          resolvedPassthrough.rangeEnd
+        }
+
       val statusText =
         when {
           isHead && rangeHeader == null && resp.isSuccessful -> "200 OK"
+          needSyntheticPartial -> "206 Partial Content"
           code == 206 -> "206 Partial Content"
           code == 200 -> "200 OK"
           code == 416 -> "416 Range Not Satisfiable"
@@ -520,17 +602,22 @@ class SyncRoomServer(
         ) {
           rawUpstreamCt
         } else {
-          stream?.mimeType ?: "video/mp4"
+          activeStream.mimeType
         }
       val contentRange =
-        if (isHead && rangeHeader == null) null else upstreamContentRange
+        when {
+          isHead && rangeHeader == null -> null
+          needSyntheticPartial && syntheticEnd != null ->
+            "bytes $syntheticStart-$syntheticEnd/${syntheticTotal?.toString() ?: "*"}"
+          else -> upstreamContentRange
+        }
       val contentLength =
         if (isHead && rangeHeader == null) {
           (parsedTotalFromRange
-            ?: resp.header("Content-Length")?.takeIf { code == 200 }?.toLongOrNull()
-            ?: stream?.contentLength)?.toString()
+            ?: respCl?.takeIf { code == 200 && !resolvedPassthrough.usedRangeQueryParam }
+            ?: activeStream.contentLength)?.toString()
         } else {
-          resp.header("Content-Length") ?: stream?.contentLength?.takeIf { code == 200 }?.toString()
+          resp.header("Content-Length") ?: activeStream.contentLength?.takeIf { code == 200 }?.toString()
         }
 
       val headerBuilder =
@@ -541,7 +628,7 @@ class SyncRoomServer(
           .append("Cache-Control: no-store\r\n")
           .append("Access-Control-Allow-Origin: *\r\n")
           .append("Access-Control-Expose-Headers: X-Relay-Error, X-Relay-Source, X-Relay-Mime\r\n")
-          .append("X-Relay-Source: ").append(stream?.sourceClient ?: "Direct").append("\r\n")
+          .append("X-Relay-Source: ").append(activeStream.sourceClient.ifBlank { "Direct" }).append("\r\n")
           .append("X-Relay-Mime: ").append(contentType).append("\r\n")
       if (!contentRange.isNullOrBlank()) {
         headerBuilder.append("Content-Range: ").append(contentRange).append("\r\n")

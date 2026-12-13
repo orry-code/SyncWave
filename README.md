@@ -174,7 +174,7 @@ During active rooms, SyncWave runs a foreground media-playback keep-alive servic
 - **Web Device Compatibility**: Any modern mobile or desktop browser (Chrome, Edge, Safari, Firefox) on the same local network.
 - **Network**: Local Wi-Fi router or mobile hotspot (client isolation / AP isolation must be disabled on the router so devices can reach the host's local IP).
 - **Android Permissions Used**:
-    - `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE` — Local HTTP/WebSocket hosting, mDNS room discovery, and media fetching.
-    - `CAMERA` — Optional, used only when scanning room invite QR codes.
-    - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `WAKE_LOCK` — Keeps room servers and speaker sync alive in the background.
-    - `POST_NOTIFICATIONS` — Displays the active room keep-alive notification and optional release update alerts on Android 13+.
+  - `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE` — Local HTTP/WebSocket hosting, mDNS room discovery, and media fetching.
+  - `CAMERA` — Optional, used only when scanning room invite QR codes.
+  - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `WAKE_LOCK` — Keeps room servers and speaker sync alive in the background.
+  - `POST_NOTIFICATIONS` — Displays the active room keep-alive notification and optional release update alerts on Android 13+.

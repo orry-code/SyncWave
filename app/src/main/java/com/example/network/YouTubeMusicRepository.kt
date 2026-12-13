@@ -104,6 +104,8 @@ class YouTubeMusicRepository(
   private val interceptedStreamCache = ConcurrentHashMap<String, DirectMediaStream>()
   private val inFlightStreams = ConcurrentHashMap<String, CompletableDeferred<DirectMediaStream?>>()
   private val lastStreamErrors = ConcurrentHashMap<String, String>()
+  private val failedClientsByVideo = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
+  private val failedUrlsByVideo = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
 
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
   private val userAgent =
@@ -395,7 +397,41 @@ class YouTubeMusicRepository(
     directStreamCache.keys.filter { it.startsWith("$videoId:") }.forEach { directStreamCache.remove(it) }
     interceptedStreamCache.keys.filter { it.startsWith("$videoId:") }.forEach { interceptedStreamCache.remove(it) }
     streamBuffer?.invalidate(videoId)
+    failedClientsByVideo.remove(videoId)
+    failedUrlsByVideo.remove(videoId)
     lastStreamErrors.remove(videoId)
+  }
+
+  fun reportStreamFailed(videoId: String, stream: DirectMediaStream?, reason: String? = null) {
+    if (videoId.isBlank()) return
+    val now = System.currentTimeMillis()
+    if (stream != null) {
+      if (stream.url.isNotBlank()) {
+        failedUrlsByVideo.computeIfAbsent(videoId) { ConcurrentHashMap() }[stream.url] = now
+      }
+      val clientKey = stream.sourceClient.substringBefore('/').trim()
+      if (clientKey.isNotBlank()) {
+        failedClientsByVideo.computeIfAbsent(videoId) { ConcurrentHashMap() }[clientKey] = now
+      }
+    }
+    directStreamCache.keys.filter { it.startsWith("$videoId:") }.forEach { directStreamCache.remove(it) }
+    interceptedStreamCache.keys.filter { it.startsWith("$videoId:") }.forEach { interceptedStreamCache.remove(it) }
+    streamBuffer?.invalidate(videoId)
+    if (!reason.isNullOrBlank()) {
+      lastStreamErrors[videoId] = reason
+    }
+  }
+
+  private fun recentFailedKeys(map: ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>, videoId: String): Set<String> {
+    val entries = map[videoId] ?: return emptySet()
+    val cutoff = System.currentTimeMillis() - 180_000L
+    val active = hashSetOf<String>()
+    val iter = entries.entries.iterator()
+    while (iter.hasNext()) {
+      val e = iter.next()
+      if (e.value < cutoff) iter.remove() else active.add(e.key)
+    }
+    return active
   }
 
   fun clearStreamBuffers() {
@@ -423,11 +459,13 @@ class YouTubeMusicRepository(
     ) {
       return
     }
+    val parsedClen = extractQueryParamRaw(url, "clen")?.toLongOrNull()?.takeIf { it > 0L }
     val candidate =
       DirectMediaStream(
         videoId = videoId,
         url = url,
         mimeType = mimeType.substringBefore(";").ifBlank { "audio/mp4" },
+        contentLength = parsedClen,
         userAgent = userAgent.ifBlank { this.userAgent },
         originHeader = origin ?: "https://www.youtube.com",
         refererHeader = referer ?: "https://www.youtube.com/",
@@ -668,9 +706,12 @@ class YouTubeMusicRepository(
           ),
         )
 
-      var lastReason = "YouTube returned no streamable formats"
+      val failedClients = recentFailedKeys(failedClientsByVideo, videoId)
+      val failedUrls = recentFailedKeys(failedUrlsByVideo, videoId)
+      var lastReason = lastStreamErrors[videoId] ?: "YouTube returned no streamable formats"
 
       for (spec in specs) {
+        if (spec.clientName in failedClients) continue
         if (spec.includeSts && cachedSignatureTimestamp == null) {
           ensureBaseJsAndSts()
         }
@@ -766,6 +807,7 @@ class YouTubeMusicRepository(
               ua = spec.ua,
               originHeader = originForStream,
               sourceClient = spec.clientName,
+              failedUrls = failedUrls,
             )
           if (resolved != null) {
             directStreamCache[cacheKey] = resolved
@@ -779,20 +821,24 @@ class YouTubeMusicRepository(
 
       // Secondary fallback: watch page ytInitialPlayerResponse + base.js deciphering
       val htmlJson =
-        runCatching {
-          val req =
-            Request.Builder()
-              .url("https://www.youtube.com/watch?v=$videoId")
-              .header("User-Agent", desktopUa)
-              .header("Accept-Language", "en-US,en;q=0.9")
-              .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+678; SOCS=CAI")
-              .build()
-          val html = client.newCall(req).execute().use { resp -> resp.body?.string().orEmpty() }
-          Regex("\"jsUrl\":\"([^\"]+base\\.js)\"").find(html)?.groupValues?.getOrNull(1)
-            ?.replace("\\/", "/")
-            ?.let { cachedBaseJsUrl = it }
-          extractEmbeddedJson(html, "ytInitialPlayerResponse = ")
-        }.getOrNull()
+        if ("WEB_WATCH" in failedClients) {
+          null
+        } else {
+          runCatching {
+            val req =
+              Request.Builder()
+                .url("https://www.youtube.com/watch?v=$videoId")
+                .header("User-Agent", desktopUa)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+678; SOCS=CAI")
+                .build()
+            val html = client.newCall(req).execute().use { resp -> resp.body?.string().orEmpty() }
+            Regex("\"jsUrl\":\"([^\"]+base\\.js)\"").find(html)?.groupValues?.getOrNull(1)
+              ?.replace("\\/", "/")
+              ?.let { cachedBaseJsUrl = it }
+            extractEmbeddedJson(html, "ytInitialPlayerResponse = ")
+          }.getOrNull()
+        }
 
       if (htmlJson != null) {
         val htmlResolved =
@@ -805,6 +851,7 @@ class YouTubeMusicRepository(
             ua = desktopUa,
             originHeader = "https://www.youtube.com",
             sourceClient = "WEB_WATCH",
+            failedUrls = failedUrls,
           )
         if (htmlResolved != null) {
           directStreamCache[cacheKey] = htmlResolved
@@ -820,7 +867,11 @@ class YouTubeMusicRepository(
         else listOf("$videoId:0", "$videoId:1")
       for (ikey in interceptedKeys) {
         val cand = interceptedStreamCache[ikey]
-        if (cand != null && (System.currentTimeMillis() - cand.fetchedAtMs) < 35 * 60 * 1000L) {
+        if (cand != null &&
+            cand.url !in failedUrls &&
+            cand.sourceClient.substringBefore('/') !in failedClients &&
+            (System.currentTimeMillis() - cand.fetchedAtMs) < 35 * 60 * 1000L
+        ) {
           if (probeStreamReachable(cand)) {
             directStreamCache[cacheKey] = cand
             lastStreamErrors.remove(videoId)
@@ -832,7 +883,7 @@ class YouTubeMusicRepository(
       // Final fallback: offscreen Chromium WebView player extraction with MediaSource disabled
       val webExtracted =
         runCatching { webStreamExtractor?.extractStream(videoId) }.getOrNull()
-      if (webExtracted != null && probeStreamReachable(webExtracted)) {
+      if (webExtracted != null && webExtracted.url !in failedUrls && probeStreamReachable(webExtracted)) {
         directStreamCache[cacheKey] = webExtracted
         lastStreamErrors.remove(videoId)
         return@withContext webExtracted
@@ -842,7 +893,10 @@ class YouTubeMusicRepository(
         val cachedAudio =
           directStreamCache[streamCacheKey(videoId, preferVideo = false, preferWebm = preferWebm, requireMuxed = false)]
             ?: directStreamCache[streamCacheKey(videoId, preferVideo = false, preferWebm = false, requireMuxed = false)]
-        if (cachedAudio != null && (System.currentTimeMillis() - cachedAudio.fetchedAtMs) < 35 * 60 * 1000L) {
+        if (cachedAudio != null &&
+            cachedAudio.url !in failedUrls &&
+            (System.currentTimeMillis() - cachedAudio.fetchedAtMs) < 35 * 60 * 1000L
+        ) {
           return@withContext cachedAudio
         }
       }
@@ -860,8 +914,9 @@ class YouTubeMusicRepository(
     ua: String,
     originHeader: String?,
     sourceClient: String = "",
+    failedUrls: Set<String> = emptySet(),
   ): DirectMediaStream? {
-    val rawCandidates = extractRawCandidatesFromPlayerJson(json)
+    val rawCandidates = extractRawCandidatesFromPlayerJson(json).filter { it.url !in failedUrls }
     if (rawCandidates.isEmpty()) return null
     val ordered =
       selectOrderedStreamCandidates(
@@ -981,7 +1036,7 @@ class YouTubeMusicRepository(
       runCatching {
         openDirectStreamResponse(
           stream = stream,
-          rangeHeader = "bytes=0-1023",
+          rangeHeader = "bytes=0-65535",
           isHead = false,
           useProbeClient = true,
         ).use { resp ->
@@ -1247,13 +1302,16 @@ class YouTubeMusicRepository(
         if (targetUrl.isNotBlank()) {
           val isDefaultTrack =
             obj.optJSONObject("audioTrack")?.optBoolean("audioIsDefault", true) ?: true
+          val parsedContentLength =
+            obj.optString("contentLength").toLongOrNull()?.takeIf { it > 0L }
+              ?: extractQueryParamRaw(targetUrl, "clen")?.toLongOrNull()?.takeIf { it > 0L }
           candidates.add(
             StreamFormatCandidate(
               itag = obj.optInt("itag", 0),
               url = targetUrl,
               mimeType = obj.optString("mimeType"),
               bitrate = obj.optInt("bitrate", 0),
-              contentLength = obj.optString("contentLength").toLongOrNull(),
+              contentLength = parsedContentLength,
               isMuxed = isMuxed,
               encryptedSig = parsedCipher?.sig,
               sigParamName = parsedCipher?.sp ?: "signature",

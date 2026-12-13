@@ -13,11 +13,11 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.orrycode.syncwave"
+    applicationId = "com.aistudio.applet.xjymtn"
     minSdk = 24
     targetSdk = 36
     versionCode = 2
-    versionName = "v2.0.0"
+    versionName = "v2.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -1310,6 +1310,9 @@ object WebClientHtml {
     let relayRetryTimer = null;
     let nativeGestureUnlocked = false;
     let nativeUnlockPromise = null;
+    let nativeMidRecoveryAttempts = 0;
+    let nativeStallTicks = 0;
+    let lastNativeRecoveryAt = 0;
     let webAudioBuffer = null;
     let webAudioSource = null;
     let webAudioVideoId = null;
@@ -1774,6 +1777,10 @@ object WebClientHtml {
     async function activateNativeRelay(videoId, ytErrorCode, retryCount, useMuxedFallback) {
       if (!videoId) return;
       const attempt = Number(retryCount) || 0;
+      if (attempt === 0) {
+        nativeMidRecoveryAttempts = 0;
+      }
+      nativeStallTicks = 0;
       const forceMuxed = !!useMuxedFallback;
       clearPrimeTimers();
       clearWebAudioState();
@@ -1824,8 +1831,35 @@ object WebClientHtml {
         if (!primeState || primeState.videoId !== videoId || primeState.done) return;
         finalizeNativePrime(videoId, false);
       };
+      const recoverMidPlayback = (label) => {
+        if (currentVideoId !== videoId || playerEngine !== 'native') return;
+        if (!currentTrack || !currentTrack.isPlaying) return;
+        const nowMs = Date.now();
+        if ((nowMs - lastNativeRecoveryAt) < 1800) return;
+        lastNativeRecoveryAt = nowMs;
+        nativeMidRecoveryAttempts += 1;
+        if (nativeMidRecoveryAttempts <= 1) {
+          setEngineIndicator('native', label || 'Reconnecting Host Relay...');
+          nativeEl.removeAttribute('data-vid');
+          activateNativeRelay(videoId, 0, 1, !forceMuxed && !isVideoTrack);
+          return;
+        }
+        const hasAudioCtx = !!(window.AudioContext || window.webkitAudioContext);
+        if (hasAudioCtx && nativeMidRecoveryAttempts <= 2) {
+          activateWebAudioEngine(videoId, null, true);
+          return;
+        }
+        if (nativeMidRecoveryAttempts <= 3) {
+          setEngineIndicator('native', 'Reloading stream...');
+          nativeEl.removeAttribute('data-vid');
+          activateNativeRelay(videoId, 0, 2, true);
+        }
+      };
       const scheduleRetryOrReport = async () => {
-        if (!primeState || primeState.videoId !== videoId || primeState.done) return;
+        if (!primeState || primeState.videoId !== videoId || primeState.done) {
+          recoverMidPlayback('Relay interrupted — recovering...');
+          return;
+        }
         if (currentVideoId !== videoId) return;
         const decodeErr = nativeEl && nativeEl.error && nativeEl.error.code === 4;
         if (attempt < 1) {
@@ -1872,9 +1906,26 @@ object WebClientHtml {
       nativeEl.onloadedmetadata = () => updatePlayerCoverOverlay();
       nativeEl.onloadeddata = onCanPlay;
       nativeEl.oncanplay = onCanPlay;
-      nativeEl.onplaying = () => setEngineIndicator('native', '');
+      nativeEl.onplaying = () => {
+        nativeStallTicks = 0;
+        setEngineIndicator('native', '');
+      };
       nativeEl.onwaiting = () => {
         if (currentTrack && currentTrack.isPlaying) setEngineIndicator('native', 'Buffering stream...');
+      };
+      nativeEl.onstalled = () => {
+        if (currentTrack && currentTrack.isPlaying && currentVideoId === videoId) {
+          setEngineIndicator('native', 'Buffering stream...');
+        }
+      };
+      nativeEl.onended = () => {
+        if (currentVideoId === videoId && currentTrack && currentTrack.isPlaying) {
+          const dur = getCurrentPlaybackDuration();
+          const cur = getCurrentPlaybackSeconds();
+          if (dur > 5 && cur < dur - 3.5) {
+            recoverMidPlayback('Stream ended early — recovering...');
+          }
+        }
       };
       nativeEl.onerror = () => {
         scheduleRetryOrReport();
@@ -2262,21 +2313,12 @@ object WebClientHtml {
           ws.send(JSON.stringify({ type: 'SYNC_STATUS', clockOffsetMs, rttMs: bestRtt }));
         }
       } else if (msg.type === 'LOAD_TRACK') {
-        currentVideoId = msg.videoId;
-        cancelScheduledExecution();
-        clearWebAudioState();
-        latestHostSync = null;
-        pendingPlayAfterUnlock = false;
-        readySentForVideo = null;
-        ytFallbackTriedForVideo = null;
-        lastRelayFailureReason = '';
-        const nativeEl = getNativePlayer();
-        if (nativeEl) {
-          try {
-            nativeEl.playbackRate = 1.0;
-            nativeEl.pause();
-          } catch (_) {}
-        }
+        const sameTrackPlaying =
+          currentVideoId === msg.videoId &&
+          currentTrack &&
+          currentTrack.isPlaying &&
+          !primeState &&
+          readySentForVideo === msg.videoId;
         currentTrack = {
           ...(currentTrack || {}),
           videoId: msg.videoId,
@@ -2287,6 +2329,27 @@ object WebClientHtml {
           isVideo: !!msg.isVideo
         };
         applyAdaptiveArtworkTheme(msg.thumbnailUrl || ('https://i.ytimg.com/vi/' + msg.videoId + '/hqdefault.jpg'));
+        if (sameTrackPlaying) {
+          if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'REQUEST_CATCHUP' }));
+          return;
+        }
+        currentVideoId = msg.videoId;
+        cancelScheduledExecution();
+        clearWebAudioState();
+        latestHostSync = null;
+        pendingPlayAfterUnlock = false;
+        readySentForVideo = null;
+        ytFallbackTriedForVideo = null;
+        lastRelayFailureReason = '';
+        nativeMidRecoveryAttempts = 0;
+        nativeStallTicks = 0;
+        const nativeEl = getNativePlayer();
+        if (nativeEl) {
+          try {
+            nativeEl.playbackRate = 1.0;
+            nativeEl.pause();
+          } catch (_) {}
+        }
         loadAndPrime(msg.videoId);
       } else if (msg.type === 'ROOM_STATE') {
         renderRoom(msg);
@@ -2700,6 +2763,7 @@ object WebClientHtml {
     function startDriftCheck(cmd, mySeq) {
       if (driftStartTimeoutId) { clearTimeout(driftStartTimeoutId); driftStartTimeoutId = null; }
       if (driftTimer) { clearInterval(driftTimer); driftTimer = null; }
+      nativeStallTicks = 0;
       driftStartTimeoutId = setTimeout(() => {
         if (mySeq !== activeScheduleSeq) return;
         const check = () => {
@@ -2726,16 +2790,44 @@ object WebClientHtml {
             }
           } else if (playerEngine === 'native') {
             const nativeEl = getNativePlayer();
-            if (!nativeEl || nativeEl.readyState < 2 || nativeEl.paused) return;
+            if (!nativeEl) return;
+            const dur = getCurrentPlaybackDuration();
+            if (nativeEl.ended && dur > 5 && expected < dur - 3.5) {
+              if (typeof nativeEl.onended === 'function') nativeEl.onended();
+              return;
+            }
+            if (nativeEl.readyState < 2) {
+              nativeStallTicks += 1;
+              if (nativeStallTicks >= 5 && (Date.now() - lastNativeRecoveryAt) >= 4000) {
+                nativeStallTicks = 0;
+                if (typeof nativeEl.onerror === 'function') nativeEl.onerror();
+              }
+              return;
+            }
+            nativeStallTicks = 0;
+            if (nativeEl.paused) {
+              if (!pendingPlayAfterUnlock && speakersUnlocked) {
+                try {
+                  if (Math.abs((nativeEl.currentTime || 0) - expected) > 0.35) {
+                    nativeEl.currentTime = expected + 0.04;
+                  }
+                  const rp = nativeEl.play();
+                  if (rp && typeof rp.catch === 'function') {
+                    rp.catch(() => {});
+                  }
+                } catch (_) {}
+              }
+              return;
+            }
             const measured = Number(nativeEl.currentTime) || 0;
             const diff = expected - measured; // positive = web is behind host
-            if (Math.abs(diff) > 0.48) {
+            if (Math.abs(diff) > 0.85) {
               try {
                 nativeEl.playbackRate = 1.0;
                 nativeEl.currentTime = expected + 0.06;
               } catch (_) {}
             } else if (Math.abs(diff) > 0.045) {
-              const rate = Math.max(0.92, Math.min(1.08, 1.0 + diff * 0.45));
+              const rate = Math.max(0.90, Math.min(1.12, 1.0 + diff * 0.45));
               nativeEl.playbackRate = Number(rate.toFixed(3));
             } else if (nativeEl.playbackRate !== 1.0) {
               nativeEl.playbackRate = 1.0;
@@ -2753,7 +2845,7 @@ object WebClientHtml {
         };
         check();
         driftTimer = setInterval(check, 1100);
-      }, 450);
+      }, 1100);
     }
 
     function switchTab(name) {

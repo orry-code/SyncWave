@@ -262,11 +262,23 @@ class YouTubeWebStreamExtractor(
     if (qIdx < 0) return rawUrl
     val base = rawUrl.substring(0, qIdx)
     val query = rawUrl.substring(qIdx + 1)
-    val dropKeys = setOf("range", "rn", "rbuf", "alr", "srfvp")
+    val pairs = query.split("&").filter { it.isNotBlank() }
+    val signedKeys =
+      pairs
+        .firstOrNull { it.substringBefore('=') == "sparams" }
+        ?.substringAfter('=', "")
+        ?.let { raw ->
+          runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        }
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.toSet()
+        ?: emptySet()
+    val dropKeys = setOf("range", "rn", "rbuf", "alr", "srfvp") - signedKeys
     val kept =
-      query.split("&").filter { pair ->
+      pairs.filter { pair ->
         val key = pair.substringBefore('=')
-        key !in dropKeys && pair.isNotBlank()
+        key !in dropKeys
       }
     return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
   }
